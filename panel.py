@@ -24,6 +24,8 @@ def q(sql, *args):
 
 def init():
     q("CREATE TABLE IF NOT EXISTS servers(id INTEGER PRIMARY KEY, name TEXT, host TEXT, port INTEGER, proxy TEXT, payload TEXT)")
+    if "hostkey" not in [r["name"] for r in q("PRAGMA table_info(servers)")]:
+        q("ALTER TABLE servers ADD COLUMN hostkey TEXT DEFAULT ''")
     q("CREATE TABLE IF NOT EXISTS clients(device TEXT PRIMARY KEY, name TEXT, server INTEGER, login TEXT, password TEXT, blocked INTEGER DEFAULT 0)")
     q("CREATE TABLE IF NOT EXISTS pending(device TEXT PRIMARY KEY, seen REAL)")
 
@@ -46,10 +48,11 @@ def page():
         return '<label>Сервер<select name="server">' + "".join(
             f'<option value="{s["id"]}"{" selected" if s["id"] == current else ""}>{e(s["name"])}</option>' for s in servers) + "</select></label>"
     def server_form(s):
-        s = s or {"id": "", "name": "", "host": "", "port": 443, "proxy": "", "payload": ""}
+        s = s or {"id": "", "name": "", "host": "", "port": 443, "proxy": "", "payload": "", "hostkey": ""}
         return ('<form method="post" action="/admin/server">' + hid("id", s["id"]) + inp("name", "Название", s["name"])
                 + inp("host", "SSH хост", s["host"]) + inp("port", "SSH порт", s["port"]) + inp("proxy", "Прокси host:port", s["proxy"])
-                + f'<label>Payload<textarea name="payload" rows="5">{e(s["payload"])}</textarea></label><button>Сохранить</button></form>')
+                + f'<label>Payload<textarea name="payload" rows="5">{e(s["payload"])}</textarea></label>'
+                + f'<label>Отпечатки ключа (SHA256:...)<textarea name="hostkey" rows="4">{e(s["hostkey"] or "")}</textarea></label><button>Сохранить</button></form>')
     out = ['<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Панель</title>',
            '<style>body{font:16px sans-serif;margin:16px;max-width:600px}input,textarea,select{display:block;width:100%;box-sizing:border-box;padding:8px;margin:2px 0 8px}button{padding:10px 16px;margin:4px 0}details{border:1px solid #aaa;border-radius:8px;padding:8px;margin:8px 0}</style>',
            "<h2>Новые телефоны</h2>"]
@@ -82,11 +85,11 @@ def page():
 def admin_action(action, f):
     device = f.get("device", "")
     if action == "server":
-        vals = (f.get("name", ""), f.get("host", "").strip(), int(f.get("port") or 22), f.get("proxy", "").strip(), f.get("payload", "").strip())
+        vals = (f.get("name", ""), f.get("host", "").strip(), int(f.get("port") or 22), f.get("proxy", "").strip(), f.get("payload", "").strip(), f.get("hostkey", "").strip())
         if f.get("id"):
-            q("UPDATE servers SET name=?,host=?,port=?,proxy=?,payload=? WHERE id=?", *vals, int(f["id"]))
+            q("UPDATE servers SET name=?,host=?,port=?,proxy=?,payload=?,hostkey=? WHERE id=?", *vals, int(f["id"]))
         else:
-            q("INSERT INTO servers(name,host,port,proxy,payload) VALUES(?,?,?,?,?)", *vals)
+            q("INSERT INTO servers(name,host,port,proxy,payload,hostkey) VALUES(?,?,?,?,?,?)", *vals)
     elif action == "client":
         q("INSERT INTO clients(device,name,server,login,password) VALUES(?,?,?,?,?) ON CONFLICT(device) DO UPDATE SET "
           "name=excluded.name,server=excluded.server,login=excluded.login,password=excluded.password",
@@ -169,7 +172,7 @@ class H(BaseHTTPRequestHandler):
             rows = q("SELECT * FROM servers WHERE id=?", c["server"])
             configs = [{"id": f's{s["id"]}', "name": s["name"], "mode": "SSH_PROXY_PAYLOAD" if s["proxy"] else "SSH_PAYLOAD",
                         "sshHost": s["host"], "sshPort": s["port"], "username": c["login"], "password": c["password"],
-                        "proxy": s["proxy"], "payload": s["payload"]} for s in rows]
+                        "proxy": s["proxy"], "payload": s["payload"], "hostKey": s["hostkey"] or ""} for s in rows]
             key = hashlib.sha256(f'{APP_SECRET}:{c["device"]}'.encode()).digest()
             nonce = os.urandom(12)
             return self.js({"enc": base64.b64encode(nonce + AESGCM(key).encrypt(nonce, json.dumps(configs).encode(), None)).decode()})

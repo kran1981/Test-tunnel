@@ -38,6 +38,42 @@ CORE = MAIN / "java/com/payloadtunnel"
 edit(CORE / "core/ProxyHandshake.kt", r"NEXT_RESPONSE_TIMEOUT_MS = 5_000", "NEXT_RESPONSE_TIMEOUT_MS = 1_500")
 edit(CORE / "vpn/TunnelVpnService.kt", r"if \(!checkTimeBeforeConnect\(\)\) \{\s*shutdown\(null\)\s*return\s*\}", "")
 edit(CORE / "vpn/TunnelVpnService.kt", r"runCatching \{ Graph\.api\.heartbeat\(Graph\.session\.deviceId, connected = false\) \}", "")
+# проверка ключа SSH-сервера
+def after(path, anchor, extra):
+    text = path.read_text(encoding="utf-8")
+    if anchor not in text:
+        sys.exit(f"Не найдено в {path}: {anchor}")
+    path.write_text(text.replace(anchor, anchor + extra, 1), encoding="utf-8")
+
+PROFILE = CORE / "data/Profile.kt"
+after(PROFILE, "val remoteDns: Boolean = true,", '\n    val hostKey: String = "",')
+after(PROFILE, 'remoteDns = o.optBoolean("remoteDns", true),', '\n                hostKey = o.optString("hostKey"),')
+SSHK = CORE / "core/SshConnection.kt"
+after(SSHK, "val jsch = JSch()", "\n            jsch.hostKeyRepository = PinnedHostKeys(profile.hostKey)")
+edit(SSHK, r'setConfig\("StrictHostKeyChecking", "no"\)', 'setConfig("StrictHostKeyChecking", if (profile.hostKey.isBlank()) "no" else "yes")')
+with SSHK.open("a", encoding="utf-8") as f:
+    f.write("""
+private class PinnedHostKeys(expected: String) : com.jcraft.jsch.HostKeyRepository {
+    private val pins = Regex("SHA256:[A-Za-z0-9+/]{43}").findAll(expected).map { it.value }.toSet()
+    private val required = expected.isNotBlank()
+
+    override fun check(host: String?, key: ByteArray?): Int {
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(key ?: ByteArray(0))
+        val seen = "SHA256:" + android.util.Base64.encodeToString(hash, android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING)
+        AppLog.i("Server key " + seen)
+        if (!required || seen in pins) return com.jcraft.jsch.HostKeyRepository.OK
+        AppLog.w("Server key does not match. Password was not sent.")
+        return com.jcraft.jsch.HostKeyRepository.CHANGED
+    }
+
+    override fun add(hostkey: com.jcraft.jsch.HostKey?, ui: UserInfo?) {}
+    override fun remove(host: String?, type: String?) {}
+    override fun remove(host: String?, type: String?, key: ByteArray?) {}
+    override fun getKnownHostsRepositoryID(): String = "panel"
+    override fun getHostKey(): Array<com.jcraft.jsch.HostKey> = emptyArray()
+    override fun getHostKey(host: String?, type: String?): Array<com.jcraft.jsch.HostKey> = emptyArray()
+}
+""")
 with open("app/proguard-rules.pro", "a", encoding="utf-8") as f:
     f.write("\n-dontwarn com.google.errorprone.annotations.**\n")
 print("OK:", name)
