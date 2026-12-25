@@ -110,7 +110,7 @@ def page():
         out.append(f'<details><summary>{e(c["name"])} (ID {e(c["device"][:8])}){e(status(c))}</summary>'
                    + '<form method="post" action="/admin/client">' + d + inp("name", "Имя клиента", c["name"]) + options(c["server"])
                    + inp("login", "Логин", c["login"]) + inp("password", "Пароль (для VLESS: UUID)", c["password"]) + paid_input(c["paid"] or "") + "<button>Сохранить</button></form>"
-                   + button("extend", "Оплатил: +91 день", d, True)
+                   + button("extend", "Оплатил: +90 дней", d, True)
                    + button("block", "Разблокировать" if c["blocked"] else "Заблокировать", d)
                    + button("delete", "Удалить клиента", d, True) + "</details>")
     out.append("<h2>Серверы</h2>")
@@ -138,7 +138,7 @@ def admin_action(action, f):
             start = today()
             if c["paid"] and c["paid"] > start.isoformat():
                 start = datetime.date.fromisoformat(c["paid"])
-            q("UPDATE clients SET paid=?, blocked=0 WHERE device=?", (start + datetime.timedelta(days=91)).isoformat(), device)
+            q("UPDATE clients SET paid=?, blocked=0 WHERE device=?", (start + datetime.timedelta(days=90)).isoformat(), device)
     elif action == "block":
         q("UPDATE clients SET blocked=1-blocked WHERE device=?", device)
     elif action == "delete":
