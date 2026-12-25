@@ -138,15 +138,20 @@ home += """
 private fun PaidChip(paidUntil: String) {
     val fmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
     val end = runCatching { fmt.parse(paidUntil) }.getOrNull() ?: return
-    val today = fmt.parse(fmt.format(java.util.Date())) ?: return
-    val days = Math.round((end.time - today.time) / 86_400_000.0).toInt()
-    val color = if (days < 0) Failed else if (days <= 3) Working else Lime
-    val date = java.text.SimpleDateFormat("dd.MM.yyyy", java.util.Locale.US).format(end)
-    val text = when {
-        days < 0 -> "Оплата закончилась " + date
-        days == 0 -> "Оплачено: сегодня последний день"
-        else -> "Оплачено до " + date + " · " + days + " дн."
+    // доступ действует до конца оплаченного дня; счётчик тикает каждую секунду
+    val deadline = end.time + 86_400_000L
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(paidUntil) {
+        while (true) {
+            now = System.currentTimeMillis()
+            delay(1000)
+        }
     }
+    val left = (deadline - now) / 1000
+    val days = left / 86_400
+    val clock = String.format(java.util.Locale.US, "%02d:%02d:%02d", left % 86_400 / 3600, left % 3600 / 60, left % 60)
+    val color = if (left <= 0) Failed else if (days < 3) Working else Lime
+    val text = if (left <= 0) "Оплата закончилась" else "Осталось " + days + " дн. " + clock
     Row(
         Modifier.clip(CircleShape).background(Color.White.copy(alpha = 0.05f))
             .border(1.dp, color.copy(alpha = 0.4f), CircleShape).padding(horizontal = 14.dp, vertical = 8.dp),
