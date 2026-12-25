@@ -18,6 +18,8 @@ jobs:
     env:
       VERSION_CODE: ${{ github.run_number }}
       VERSION_NAME: 1.0.${{ github.run_number }}
+      SERVER_URL: https://panel.krancardinalcommerce.com
+      APP_SECRET: ${{ secrets.APP_SECRET }}
     steps:
       - name: Checkout (with tun2socks submodule)
         uses: actions/checkout@v4
