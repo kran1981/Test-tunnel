@@ -76,4 +76,20 @@ private class PinnedHostKeys(expected: String) : com.jcraft.jsch.HostKeyReposito
 """)
 with open("app/proguard-rules.pro", "a", encoding="utf-8") as f:
     f.write("\n-dontwarn com.google.errorprone.annotations.**\n")
+# значок приложения из icon.png (лежит в корне репозитория)
+import os, shutil
+if os.path.exists("icon.png"):
+    res = "app/src/main/res"
+    os.makedirs(res + "/drawable-nodpi", exist_ok=True)
+    shutil.copy("icon.png", res + "/drawable-nodpi/ic_app_art.png")
+    head = '<?xml version="1.0" encoding="utf-8"?>\n'
+    ns = 'xmlns:android="http://schemas.android.com/apk/res/android"'
+    with open(res + "/drawable/ic_launcher.xml", "w", encoding="utf-8") as f:
+        f.write(head + f'<bitmap {ns} android:src="@drawable/ic_app_art" />\n')
+    with open(res + "/drawable-v26/ic_launcher.xml", "w", encoding="utf-8") as f:
+        f.write(head + f'<adaptive-icon {ns}>\n'
+                '    <background android:drawable="@drawable/ic_app_art" />\n'
+                '    <foreground android:drawable="@android:color/transparent" />\n'
+                '</adaptive-icon>\n')
+    print("OK: icon")
 print("OK:", name)
