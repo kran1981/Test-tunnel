@@ -92,4 +92,35 @@ if os.path.exists("icon.png"):
                 '    <foreground android:drawable="@android:color/transparent" />\n'
                 '</adaptive-icon>\n')
     print("OK: icon")
+# VLESS: проверять сертификат сервера (для SSH защитой служат отпечатки ключа)
+def vless_tls(path, old, new):
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    assert text.count(old) == 1, (path, old)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text.replace(old, new))
+
+core = "app/src/main/java/com/payloadtunnel/core/"
+vless_tls(core + "Tls.kt",
+          "timeoutMs: Int = 15_000): SSLSocket {",
+          "timeoutMs: Int = 15_000, verifyNames: List<String> = emptyList()): SSLSocket {")
+vless_tls(core + "Tls.kt",
+          "val ssl = context.socketFactory.createSocket(plain, sni, port, true) as SSLSocket",
+          "val factory = if (verifyNames.isEmpty()) context.socketFactory\n"
+          "            else javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory\n"
+          "        val ssl = factory.createSocket(plain, sni, port, true) as SSLSocket")
+vless_tls(core + "Tls.kt",
+          "ssl.startHandshake()\n",
+          "ssl.startHandshake()\n"
+          "        if (verifyNames.isNotEmpty()) {\n"
+          "            val verifier = javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier()\n"
+          "            if (verifyNames.none { verifier.verify(it, ssl.session) }) {\n"
+          "                ssl.close()\n"
+          "                throw javax.net.ssl.SSLPeerUnverifiedException(\"Server certificate does not match\")\n"
+          "            }\n"
+          "        }\n")
+vless_tls(core + "VlessUpstream.kt",
+          "Tls.wrap(raw, sni, profile.sshPort, timeoutMs)",
+          "Tls.wrap(raw, sni, profile.sshPort, timeoutMs, listOf(sni, wsHost, profile.sshHost))")
+print("OK: vless tls")
 print("OK:", name)
