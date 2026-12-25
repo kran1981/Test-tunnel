@@ -90,7 +90,7 @@ jobs:
           echo "App signature SHA-256: $sig"
 
       - name: Unit tests
-        run: ./gradlew --no-daemon --stacktrace testReleaseUnitTest
+        run: python3 brand.py "FREETERNET" && ./gradlew --no-daemon --stacktrace testReleaseUnitTest
 
       - name: Build release APK
         run: ./gradlew --no-daemon --stacktrace assembleRelease
