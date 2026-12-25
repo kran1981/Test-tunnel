@@ -33,6 +33,11 @@ class AdManager(@Suppress("UNUSED_PARAMETER") activity: Activity) {
     fun showRewarded(onLoading: (Boolean) -> Unit, onReward: () -> Unit, onError: (String) -> Unit) {}
 }
 """, encoding="utf-8")
+# быстрее подключение и отключение
+CORE = MAIN / "java/com/payloadtunnel"
+edit(CORE / "core/ProxyHandshake.kt", r"NEXT_RESPONSE_TIMEOUT_MS = 5_000", "NEXT_RESPONSE_TIMEOUT_MS = 1_500")
+edit(CORE / "vpn/TunnelVpnService.kt", r"if \(!checkTimeBeforeConnect\(\)\) \{\s*shutdown\(null\)\s*return\s*\}", "")
+edit(CORE / "vpn/TunnelVpnService.kt", r"runCatching \{ Graph\.api\.heartbeat\(Graph\.session\.deviceId, connected = false\) \}", "")
 with open("app/proguard-rules.pro", "a", encoding="utf-8") as f:
     f.write("\n-dontwarn com.google.errorprone.annotations.**\n")
 print("OK:", name)
