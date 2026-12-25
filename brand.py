@@ -33,4 +33,6 @@ class AdManager(@Suppress("UNUSED_PARAMETER") activity: Activity) {
     fun showRewarded(onLoading: (Boolean) -> Unit, onReward: () -> Unit, onError: (String) -> Unit) {}
 }
 """, encoding="utf-8")
+with open("app/proguard-rules.pro", "a", encoding="utf-8") as f:
+    f.write("\n-dontwarn com.google.errorprone.annotations.**\n")
 print("OK:", name)
