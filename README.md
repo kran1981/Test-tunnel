@@ -140,3 +140,4 @@ signature and you must uninstall the old app before installing it. Add the secre
 - Android may show a key icon and "VPN active" notification; this cannot be hidden.
 - Payload/proxy tricks depend on your carrier and server. If the server or proxy rejects the
   payload, the Logs screen shows the exact HTTP responses it returned.
+kran
