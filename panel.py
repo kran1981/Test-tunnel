@@ -28,6 +28,9 @@ def init():
         q("ALTER TABLE servers ADD COLUMN hostkey TEXT DEFAULT ''")
     if "sni" not in [r["name"] for r in q("PRAGMA table_info(servers)")]:
         q("ALTER TABLE servers ADD COLUMN sni TEXT DEFAULT ''")
+    for col in ("wspath", "wshost"):
+        if col not in [r["name"] for r in q("PRAGMA table_info(servers)")]:
+            q(f"ALTER TABLE servers ADD COLUMN {col} TEXT DEFAULT ''")
     q("CREATE TABLE IF NOT EXISTS clients(device TEXT PRIMARY KEY, name TEXT, server INTEGER, login TEXT, password TEXT, blocked INTEGER DEFAULT 0)")
     q("CREATE TABLE IF NOT EXISTS pending(device TEXT PRIMARY KEY, seen REAL)")
 
@@ -50,10 +53,12 @@ def page():
         return '<label>Сервер<select name="server">' + "".join(
             f'<option value="{s["id"]}"{" selected" if s["id"] == current else ""}>{e(s["name"])}</option>' for s in servers) + "</select></label>"
     def server_form(s):
-        s = s or {"id": "", "name": "", "host": "", "port": 443, "proxy": "", "payload": "", "hostkey": "", "sni": ""}
+        s = s or {"id": "", "name": "", "host": "", "port": 443, "proxy": "", "payload": "", "hostkey": "", "sni": "", "wspath": "", "wshost": ""}
         return ('<form method="post" action="/admin/server">' + hid("id", s["id"]) + inp("name", "Название", s["name"])
                 + inp("host", "SSH хост", s["host"]) + inp("port", "SSH порт", s["port"]) + inp("proxy", "Прокси host:port", s["proxy"])
                 + inp("sni", "SNI (только для SSL/TLS: прокси и payload оставь пустыми)", s["sni"] or "")
+                + inp("wspath", "VLESS: путь WebSocket (только для VLESS, например /vless)", s["wspath"] or "")
+                + inp("wshost", "VLESS: Host (можно пусто)", s["wshost"] or "")
                 + f'<label>Payload<textarea name="payload" rows="5">{e(s["payload"])}</textarea></label>'
                 + f'<label>Отпечатки ключа (SHA256:...)<textarea name="hostkey" rows="4">{e(s["hostkey"] or "")}</textarea></label><button>Сохранить</button></form>')
     out = ['<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Панель</title>',
@@ -66,7 +71,7 @@ def page():
         head = f'<details><summary>ID {e(p["device"][:8])}</summary>'
         if servers:
             head += ('<form method="post" action="/admin/client">' + hid("device", p["device"]) + inp("name", "Имя клиента") + options(None)
-                     + inp("login", "Логин") + inp("password", "Пароль") + "<button>Добавить клиента</button></form>")
+                     + inp("login", "Логин") + inp("password", "Пароль (для VLESS: UUID)") + "<button>Добавить клиента</button></form>")
         else:
             head += "<p>Сначала добавь сервер.</p>"
         out.append(head + button("forget", "Убрать", hid("device", p["device"]), True) + "</details>")
@@ -75,7 +80,7 @@ def page():
         d = hid("device", c["device"])
         out.append(f'<details><summary>{e(c["name"])} (ID {e(c["device"][:8])}){" — ЗАБЛОКИРОВАН" if c["blocked"] else ""}</summary>'
                    + '<form method="post" action="/admin/client">' + d + inp("name", "Имя клиента", c["name"]) + options(c["server"])
-                   + inp("login", "Логин", c["login"]) + inp("password", "Пароль", c["password"]) + "<button>Сохранить</button></form>"
+                   + inp("login", "Логин", c["login"]) + inp("password", "Пароль (для VLESS: UUID)", c["password"]) + "<button>Сохранить</button></form>"
                    + button("block", "Разблокировать" if c["blocked"] else "Заблокировать", d)
                    + button("delete", "Удалить клиента", d, True) + "</details>")
     out.append("<h2>Серверы</h2>")
@@ -88,11 +93,11 @@ def page():
 def admin_action(action, f):
     device = f.get("device", "")
     if action == "server":
-        vals = (f.get("name", ""), f.get("host", "").strip(), int(f.get("port") or 22), f.get("proxy", "").strip(), f.get("payload", "").strip(), f.get("hostkey", "").strip(), f.get("sni", "").strip())
+        vals = (f.get("name", ""), f.get("host", "").strip(), int(f.get("port") or 22), f.get("proxy", "").strip(), f.get("payload", "").strip(), f.get("hostkey", "").strip(), f.get("sni", "").strip(), f.get("wspath", "").strip(), f.get("wshost", "").strip())
         if f.get("id"):
-            q("UPDATE servers SET name=?,host=?,port=?,proxy=?,payload=?,hostkey=?,sni=? WHERE id=?", *vals, int(f["id"]))
+            q("UPDATE servers SET name=?,host=?,port=?,proxy=?,payload=?,hostkey=?,sni=?,wspath=?,wshost=? WHERE id=?", *vals, int(f["id"]))
         else:
-            q("INSERT INTO servers(name,host,port,proxy,payload,hostkey,sni) VALUES(?,?,?,?,?,?,?)", *vals)
+            q("INSERT INTO servers(name,host,port,proxy,payload,hostkey,sni,wspath,wshost) VALUES(?,?,?,?,?,?,?,?,?)", *vals)
     elif action == "client":
         q("INSERT INTO clients(device,name,server,login,password) VALUES(?,?,?,?,?) ON CONFLICT(device) DO UPDATE SET "
           "name=excluded.name,server=excluded.server,login=excluded.login,password=excluded.password",
@@ -107,7 +112,7 @@ def admin_action(action, f):
     elif action == "delserver":
         q("DELETE FROM servers WHERE id=?", int(f["id"]))
     elif action == "payload" and f.get("payload", "").strip():
-        q("UPDATE servers SET payload=? WHERE COALESCE(sni,'')=''", f["payload"].strip())
+        q("UPDATE servers SET payload=? WHERE COALESCE(sni,'')='' AND COALESCE(wspath,'')=''", f["payload"].strip())
 
 class H(BaseHTTPRequestHandler):
     timeout = 30
@@ -177,6 +182,10 @@ class H(BaseHTTPRequestHandler):
                         "sni": s["sni"] or "",
                         "sshHost": s["host"], "sshPort": s["port"], "username": c["login"], "password": c["password"],
                         "proxy": s["proxy"], "payload": s["payload"], "hostKey": s["hostkey"] or ""} for s in rows]
+            for cfg, s in zip(configs, rows):
+                if s["wspath"]:
+                    cfg.update(mode="VLESS_WS_TLS", vlessUuid=c["password"].strip(), wsPath=s["wspath"], wsHost=s["wshost"] or "",
+                               username="", password="", proxy="", payload="", hostKey="")
             key = hashlib.sha256(f'{APP_SECRET}:{c["device"]}'.encode()).digest()
             nonce = os.urandom(12)
             return self.js({"enc": base64.b64encode(nonce + AESGCM(key).encrypt(nonce, json.dumps(configs).encode(), None)).decode()})
