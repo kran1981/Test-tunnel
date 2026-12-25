@@ -166,4 +166,43 @@ private fun PaidChip(paidUntil: String) {
 with open(home_kt, "w", encoding="utf-8") as f:
     f.write(home)
 print("OK: paid chip")
+# не работать, если дата и время в телефоне выставлены не автоматически
+ui = "app/src/main/java/com/payloadtunnel/ui/"
+vless_tls(ui + "MainActivity.kt",
+          "    private fun compromised(): Boolean",
+          "    private val autoTimeOff = mutableStateOf(false)\n\n"
+          "    private fun isAutoTimeOff(): Boolean =\n"
+          "        android.provider.Settings.Global.getInt(contentResolver, android.provider.Settings.Global.AUTO_TIME, 1) == 0\n\n"
+          "    private fun compromised(): Boolean")
+vless_tls(ui + "MainActivity.kt",
+          "if (compromised()) killApp()\n",
+          "if (compromised()) killApp()\n"
+          "        autoTimeOff.value = isAutoTimeOff()\n"
+          "        if (autoTimeOff.value) TunnelVpnService.disconnect(this)\n")
+vless_tls(ui + "MainActivity.kt",
+          "sessionState == Session.State.BANNED ->",
+          "autoTimeOff.value -> AutoTimeScreen {\n"
+          "                startActivity(android.content.Intent(android.provider.Settings.ACTION_DATE_SETTINGS))\n"
+          "            }\n"
+          "            sessionState == Session.State.BANNED ->")
+with open(ui + "GateScreens.kt", "a", encoding="utf-8") as f:
+    f.write("""
+@Composable
+fun AutoTimeScreen(onOpenSettings: () -> Unit) {
+    AppBackground {
+        Column(
+            Modifier.fillMaxSize().padding(32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
+        ) {
+            Logo(72)
+            Spacer(Modifier.height(20.dp))
+            Text("Включите автоматическую дату и время", color = TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.SemiBold,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            Spacer(Modifier.height(24.dp))
+            PrimaryButton("Открыть настройки", onClick = onOpenSettings)
+        }
+    }
+}
+""")
+print("OK: auto time")
 print("OK:", name)
