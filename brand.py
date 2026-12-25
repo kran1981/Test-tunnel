@@ -123,4 +123,42 @@ vless_tls(core + "VlessUpstream.kt",
           "Tls.wrap(raw, sni, profile.sshPort, timeoutMs)",
           "Tls.wrap(raw, sni, profile.sshPort, timeoutMs, listOf(sni, wsHost, profile.sshHost))")
 print("OK: vless tls")
+# счётчик оплаты над кнопкой подключения (дата приходит из панели)
+profile_kt = "app/src/main/java/com/payloadtunnel/data/Profile.kt"
+home_kt = "app/src/main/java/com/payloadtunnel/ui/HomeScreen.kt"
+vless_tls(profile_kt, 'val hostKey: String = "",', 'val hostKey: String = "",\n    val paidUntil: String = "",')
+vless_tls(profile_kt, 'hostKey = o.optString("hostKey"),', 'hostKey = o.optString("hostKey"),\n                paidUntil = o.optString("paidUntil"),')
+with open(home_kt, encoding="utf-8") as f:
+    home = f.read()
+import re as _re
+home, n = _re.subn(r"(\n[ \t]*)(Spacer\(Modifier\.height\(10\.dp\)\))", r"\1selected?.let { PaidChip(it.paidUntil) }\1\2", home, count=1)
+assert n == 1, "HomeScreen: no place for PaidChip"
+home += """
+@Composable
+private fun PaidChip(paidUntil: String) {
+    val fmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+    val end = runCatching { fmt.parse(paidUntil) }.getOrNull() ?: return
+    val today = fmt.parse(fmt.format(java.util.Date())) ?: return
+    val days = Math.round((end.time - today.time) / 86_400_000.0).toInt()
+    val color = if (days < 0) Failed else if (days <= 3) Working else Lime
+    val date = java.text.SimpleDateFormat("dd.MM.yyyy", java.util.Locale.US).format(end)
+    val text = when {
+        days < 0 -> "Оплата закончилась " + date
+        days == 0 -> "Оплачено: сегодня последний день"
+        else -> "Оплачено до " + date + " · " + days + " дн."
+    }
+    Row(
+        Modifier.clip(CircleShape).background(Color.White.copy(alpha = 0.05f))
+            .border(1.dp, color.copy(alpha = 0.4f), CircleShape).padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Filled.Timer, null, tint = color, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(text, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+    }
+}
+"""
+with open(home_kt, "w", encoding="utf-8") as f:
+    f.write(home)
+print("OK: paid chip")
 print("OK:", name)

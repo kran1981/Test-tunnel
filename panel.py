@@ -110,7 +110,7 @@ def page():
         out.append(f'<details><summary>{e(c["name"])} (ID {e(c["device"][:8])}){e(status(c))}</summary>'
                    + '<form method="post" action="/admin/client">' + d + inp("name", "Имя клиента", c["name"]) + options(c["server"])
                    + inp("login", "Логин", c["login"]) + inp("password", "Пароль (для VLESS: UUID)", c["password"]) + paid_input(c["paid"] or "") + "<button>Сохранить</button></form>"
-                   + button("extend", "Оплатил: +30 дней", d, True)
+                   + button("extend", "Оплатил: +91 день", d, True)
                    + button("block", "Разблокировать" if c["blocked"] else "Заблокировать", d)
                    + button("delete", "Удалить клиента", d, True) + "</details>")
     out.append("<h2>Серверы</h2>")
@@ -138,7 +138,7 @@ def admin_action(action, f):
             start = today()
             if c["paid"] and c["paid"] > start.isoformat():
                 start = datetime.date.fromisoformat(c["paid"])
-            q("UPDATE clients SET paid=?, blocked=0 WHERE device=?", (start + datetime.timedelta(days=30)).isoformat(), device)
+            q("UPDATE clients SET paid=?, blocked=0 WHERE device=?", (start + datetime.timedelta(days=91)).isoformat(), device)
     elif action == "block":
         q("UPDATE clients SET blocked=1-blocked WHERE device=?", device)
     elif action == "delete":
@@ -224,7 +224,7 @@ class H(BaseHTTPRequestHandler):
             rows = q("SELECT * FROM servers WHERE id=?", c["server"])
             configs = [{"id": f's{s["id"]}', "name": s["name"], "mode": ("SSH_TLS_PAYLOAD" if s["payload"] else "SSH_TLS") if s["sni"] else ("SSH_PROXY_PAYLOAD" if s["proxy"] else "SSH_PAYLOAD"),
                         "sni": s["sni"] or "",
-                        "sshHost": s["host"], "sshPort": s["port"], "username": c["login"], "password": c["password"],
+                        "sshHost": s["host"], "sshPort": s["port"], "username": c["login"], "password": c["password"], "paidUntil": c["paid"] or "",
                         "proxy": s["proxy"], "payload": s["payload"], "hostKey": s["hostkey"] or ""} for s in rows]
             for cfg, s in zip(configs, rows):
                 if s["wspath"]:
