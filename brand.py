@@ -305,6 +305,112 @@ private fun PrivateDnsRow() {
 }
 """)
 print("OK: private dns menu")
+# нижнее меню: кнопка группы в Телеграме
+nav_kt = ui + "Nav.kt"
+vless_tls(nav_kt, "import androidx.compose.material.icons.automirrored.outlined.ReceiptLong\n",
+          "import androidx.compose.material.icons.automirrored.outlined.ReceiptLong\n"
+          "import androidx.compose.material.icons.automirrored.outlined.Send\n")
+vless_tls(nav_kt, "padding(horizontal = 22.dp, vertical = 4.dp)", "padding(horizontal = 12.dp, vertical = 4.dp)")
+vless_tls(nav_kt, "fontSize = 11.sp)\n                }\n            }\n",
+          "fontSize = 11.sp)\n                }\n            }\n            TelegramItem()\n")
+with open(nav_kt, "a", encoding="utf-8") as f:
+    f.write("""
+@Composable
+private fun TelegramItem() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val saved = remember { context.getSharedPreferences("telegram", android.content.Context.MODE_PRIVATE) }
+    var fresh by remember { mutableStateOf(saved.getInt("count", 0)) }
+    // раз в минуту, пока приложение на экране, спрашивает у панели число новых сообщений владельца
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        val activity = context as? androidx.activity.ComponentActivity
+        var next = 0L
+        while (true) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            val visible = activity == null || activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+            if (visible && now >= next) {
+                val seen = saved.getLong("seen", -1L)
+                val news = runCatching { com.payloadtunnel.Graph.api.news(com.payloadtunnel.Graph.session.deviceId, seen) }.getOrNull()
+                if (news != null && saved.getLong("seen", -1L) == seen) {
+                    val (last, count) = news
+                    val edit = saved.edit().putLong("last", last).putInt("count", count)
+                    // первый запуск: старые сообщения новыми не считаются
+                    if (seen < 0 || seen > last) edit.putLong("seen", last)
+                    edit.apply()
+                    fresh = count
+                }
+                next = now + if (news != null) 60_000L else 10_000L
+            }
+            kotlinx.coroutines.delay(1000)
+        }
+    }
+    Column(
+        Modifier.clip(RoundedCornerShape(14.dp)).clickable {
+            val link = android.content.Intent(
+                android.content.Intent.ACTION_VIEW,
+                android.net.Uri.parse("https://t.me/+tytO9hprEDwzZmVi"),
+            )
+            if (runCatching { context.startActivity(link) }.isFailure) {
+                android.widget.Toast.makeText(context, "Не удалось открыть Телеграм", android.widget.Toast.LENGTH_LONG).show()
+            } else {
+                saved.edit().putLong("seen", saved.getLong("last", -1L)).putInt("count", 0).apply()
+                fresh = 0
+            }
+        }.padding(horizontal = 12.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
+            Icon(Icons.AutoMirrored.Outlined.Send, "Телеграм", tint = TextSecondary, modifier = Modifier.size(20.dp))
+            if (fresh > 0) {
+                Text(
+                    if (fresh > 99) "99+" else fresh.toString(), color = Color.White, fontSize = 10.sp,
+                    modifier = Modifier.align(Alignment.TopEnd).clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFFE53935)).padding(horizontal = 5.dp, vertical = 1.dp),
+                )
+            }
+        }
+        Spacer(Modifier.height(2.dp))
+        Text("Телеграм", color = TextSecondary, fontSize = 11.sp)
+    }
+}
+""")
+# число новых сообщений группы: через VPN, если он включён, иначе напрямую
+vless_tls(str(CORE / "net/ApiClient.kt"), "    suspend fun adReward(", r"""    /** Номер последнего сообщения и сколько их после after. */
+    suspend fun news(key: String, after: Long): Pair<Long, Int> = withContext(Dispatchers.IO) {
+        val state = com.payloadtunnel.core.TunnelStatus.state.value
+        val routes = buildList {
+            if (state.status == com.payloadtunnel.core.Status.CONNECTED && state.socksPort > 0) {
+                add(java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress("127.0.0.1", state.socksPort)))
+            }
+            add(java.net.Proxy.NO_PROXY)
+        }
+        var failure: Exception = IOException("no route")
+        for (route in routes) {
+            try {
+                val conn = URL("$baseUrl/api/v1/news?after=$after").openConnection(route) as HttpURLConnection
+                try {
+                    conn.connectTimeout = 10_000
+                    conn.readTimeout = 10_000
+                    conn.useCaches = false
+                    conn.setRequestProperty("X-Api-Key", key)
+                    if (conn is HttpsURLConnection && pin.isNotBlank()) {
+                        conn.connect()
+                        verifyPin(conn)
+                    }
+                    if (conn.responseCode != 200) throw IOException("http ${conn.responseCode}")
+                    val o = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                    return@withContext o.getLong("last") to o.getInt("count")
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (e: Exception) {
+                failure = e
+            }
+        }
+        throw failure
+    }
+
+    suspend fun adReward(""")
+print("OK: telegram")
 # русский язык (технические строки в журнале остаются на английском)
 RU = {
     "ui/MainActivity.kt": {

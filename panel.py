@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Панель: серверы, клиенты, выдача конфига приложению."""
-import base64, datetime, getpass, hashlib, hmac, html, json, os, re, secrets, shutil, socket, sqlite3, smtplib, ssl, string, subprocess, sys, threading, time
+import base64, datetime, getpass, hashlib, hmac, html, json, os, re, secrets, shutil, socket, sqlite3, smtplib, ssl, string, subprocess, sys, threading, time, urllib.error, urllib.request
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlencode
@@ -43,6 +43,7 @@ def init():
     if "mgmt" not in [r["name"] for r in q("PRAGMA table_info(servers)")]:
         q("ALTER TABLE servers ADD COLUMN mgmt TEXT DEFAULT ''")
     q("CREATE TABLE IF NOT EXISTS pending(device TEXT PRIMARY KEY, seen REAL)")
+    q("CREATE TABLE IF NOT EXISTS news(id INTEGER PRIMARY KEY AUTOINCREMENT, mark TEXT UNIQUE, at REAL)")
 
 def e(v):
     return html.escape(str(v), quote=True)
@@ -121,6 +122,8 @@ def page():
     out.append("<h2>Клиенты</h2>")
     in_net = app_online() | ssh_online()
     out.append(f"<p>🟢 Сейчас в сети: <b>{len(in_net)}</b></p>")
+    if os.environ.get("TG_TOKEN"):
+        out.append(f"<p>Телеграм: {e(TG_STATE['text'])}</p>")
     out.append(button("online", "Обновить и показать нагрузку"))
     if ONLINE["at"]:
         total = sum(len(u) for u in ONLINE["users"].values())
@@ -512,6 +515,70 @@ def admin_action(action, f):
     elif action == "payload" and f.get("payload", "").strip():
         q("UPDATE servers SET payload=? WHERE COALESCE(sni,'')='' AND COALESCE(wspath,'')=''", f["payload"].strip())
 
+# ---- новые сообщения владельца группы в Телеграме (число на кнопке в приложении) ----
+TG_STATE = {"text": "подключаюсь"}
+TG_CONTENT = ("text", "photo", "video", "document", "audio", "voice", "video_note", "animation", "sticker", "poll", "location", "contact", "story")
+
+def tg(token, method, params, wait=20):
+    url = os.environ.get("TG_API", "https://api.telegram.org") + f"/bot{token}/{method}"
+    req = urllib.request.Request(url, json.dumps(params).encode(), {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=wait) as answer:
+            return json.load(answer)["result"]
+    except urllib.error.HTTPError as err:  # адрес с токеном в текст ошибки не попадает
+        try:
+            text = json.load(err)["description"]
+        except (ValueError, KeyError):
+            text = ""
+        raise RuntimeError(f"{err.code} {text}".strip()) from None
+
+def tg_owner(token, chat):
+    """ID владельца группы и пишет ли он анонимно (от имени группы)."""
+    for m in tg(token, "getChatAdministrators", {"chat_id": chat}):
+        if m["status"] == "creator":
+            return m["user"]["id"], bool(m.get("is_anonymous"))
+    return None, False
+
+def tg_mark(update, chat, owner, anonymous):
+    """Метка сообщения, если его написал владелец; иначе пусто. Альбом фотографий — одна метка."""
+    m = update.get("message") or update.get("channel_post")
+    if not m or m["chat"]["id"] != chat or not any(k in m for k in TG_CONTENT):
+        return ""
+    if "message" in update:
+        sender = m.get("sender_chat")
+        if sender:
+            if not (anonymous and sender["id"] == chat):
+                return ""
+        elif owner is None or m.get("from", {}).get("id") != owner:
+            return ""
+    return f'{chat}:g{m["media_group_id"]}' if m.get("media_group_id") else f'{chat}:{m["message_id"]}'
+
+def watch_telegram():
+    token, chat = os.environ["TG_TOKEN"], int(os.environ["TG_CHAT"])
+    offset, checked, owner, anonymous = 0, 0, None, False
+    while True:
+        try:
+            if time.time() - checked > 600:
+                owner, anonymous = tg_owner(token, chat)
+                checked = time.time()
+            for u in tg_updates(token, offset):
+                mark = tg_mark(u, chat, owner, anonymous)
+                if mark:
+                    q("INSERT OR IGNORE INTO news(mark, at) VALUES(?,?)", mark, time.time())
+                offset = u["update_id"] + 1
+            TG_STATE["text"] = f'подключён, ваших сообщений: {q("SELECT COUNT(*) n FROM news")[0]["n"]}'
+        except Exception as err:
+            TG_STATE["text"] = f"❌ {type(err).__name__}: {err}"
+            time.sleep(15)
+
+def tg_updates(token, offset, wait=50):
+    return tg(token, "getUpdates", {"offset": offset, "timeout": wait, "allowed_updates": ["message", "channel_post"]}, wait + 20)
+
+def news(after):
+    last = q("SELECT COALESCE(MAX(id), 0) n FROM news")[0]["n"]
+    count = q("SELECT COUNT(*) n FROM news WHERE id>?", after)[0]["n"] if after >= 0 else 0
+    return {"last": last, "count": count}
+
 # ---- письма о входах ----
 SMTP_HOSTS = {"gmail.com": "smtp.gmail.com", "mail.ru": "smtp.mail.ru", "bk.ru": "smtp.mail.ru", "inbox.ru": "smtp.mail.ru",
               "list.ru": "smtp.mail.ru", "yandex.ru": "smtp.yandex.ru", "yandex.by": "smtp.yandex.ru", "ya.ru": "smtp.yandex.ru"}
@@ -632,6 +699,11 @@ class H(BaseHTTPRequestHandler):
             if body is None:
                 return self.send(404)
             return self.send(200, body.encode(), "text/plain; charset=utf-8")
+        if self.path.startswith("/api/v1/news"):
+            if self.client():
+                m = re.search(r"[?&]after=(\d{1,15})(?:&|$)", self.path)
+                self.js(news(int(m.group(1)) if m else -1))
+            return
         if self.path == "/api/v1/configs":
             c = self.client()
             if not c:
@@ -703,6 +775,8 @@ def serve():
     server.context.load_cert_chain(os.environ.get("CERT", live + "/fullchain.pem"), os.environ.get("KEY", live + "/privkey.pem"))
     threading.Thread(target=hourly, daemon=True).start()
     threading.Thread(target=watch_online, daemon=True).start()
+    if os.environ.get("TG_TOKEN") and os.environ.get("TG_CHAT"):
+        threading.Thread(target=watch_telegram, daemon=True).start()
     server.serve_forever()
 
 def install():
@@ -743,11 +817,60 @@ def setup_mail():
     subprocess.run(["systemctl", "restart", "panel"], check=True)
     print("Готово. Проверочное письмо отправлено на " + to)
 
+def setup_telegram():
+    path = os.environ.get("PANEL_ENV", "/opt/panel/env")
+    old = open(path).read().splitlines()
+    lines = [l for l in old if not l.startswith("TG_")]
+    def save(extra):
+        with open(path, "w") as f:
+            f.write("\n".join(lines + extra) + "\n")
+        subprocess.run(["systemctl", "restart", "panel"], check=True)
+    token = getpass.getpass("Токен бота от @BotFather (при вводе не виден): ").strip()
+    if not re.fullmatch(r"\d{5,15}:[A-Za-z0-9_-]{30,60}", token):
+        sys.exit("Это не похоже на токен. Ничего не изменено.")
+    try:
+        bot = tg(token, "getMe", {})["username"]
+    except Exception as err:
+        sys.exit(f"Телеграм не принял токен: {err}\nНичего не изменено.")
+    if len(lines) != len(old):
+        save([])  # старое подключение мешает читать сообщения
+    print(f"Бот @{bot} найден.\n1. Добавь его в свою группу и сделай администратором.\n2. Напиши в группу любое сообщение.\nЖду до 5 минут...", flush=True)
+    offset, limit, refused = 0, time.time() + 300, set()
+    while time.time() < limit:
+        try:
+            updates = tg_updates(token, offset, 20)
+        except Exception as err:
+            sys.exit(f"Ошибка Телеграма: {err}")
+        for u in updates:
+            offset = u["update_id"] + 1
+            m = u.get("message") or u.get("channel_post")
+            if not m or m["chat"]["type"] == "private" or m["chat"]["id"] in refused or not any(k in m for k in TG_CONTENT):
+                continue
+            chat = m["chat"]
+            if input(f'Группа «{chat.get("title", "")}». Это она? (да/нет): ').strip().lower() not in ("да", "д", "y", "yes"):
+                refused.add(chat["id"])
+                continue
+            owner = None
+            if chat["type"] != "channel":
+                try:
+                    owner, _ = tg_owner(token, chat["id"])
+                except Exception as err:
+                    sys.exit(f"Не вижу администраторов группы: {err}")
+                if owner is None:
+                    sys.exit("Не вижу владельца группы. Сделай бота администратором и запусти снова.")
+            tg_updates(token, offset, 0)  # пробное сообщение не считать
+            save([f"TG_TOKEN={token}", f'TG_CHAT={chat["id"]}'])
+            print("Готово. Теперь считаются только сообщения " + ("канала." if owner is None else "владельца группы."))
+            return
+    sys.exit("Сообщений не пришло. Проверь, что бот в группе и он администратор, и запусти снова.")
+
 if __name__ == "__main__":
     command = sys.argv[1:]
     if command == ["install"]:
         install()
     elif command == ["mail"]:
         setup_mail()
+    elif command == ["telegram"]:
+        setup_telegram()
     else:
         serve()
