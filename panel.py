@@ -51,7 +51,7 @@ def inp(name, label, value=""):
     return f'<label>{label}<input name="{name}" value="{e(value)}" autocomplete="off" autocapitalize="off"></label>'
 
 def button(action, label, hidden="", ask=False):
-    confirm = ' onsubmit="return confirm(\'Точно?\')"' if ask else ""
+    confirm = f' onsubmit="return confirm(\'{ask if isinstance(ask, str) else "Точно?"}\')"' if ask else ""
     return f'<form method="post" action="/admin/{action}"{confirm}>{hidden}<button>{label}</button></form>'
 
 # значок ярлыка панели
@@ -156,7 +156,7 @@ def page():
                       if srv and srv["wspath"] else "")
                    + button("extend", "Оплатил: +90 дней", d, True)
                    + button("block", "Разблокировать" if c["blocked"] else "Заблокировать", d)
-                   + button("delete", "Удалить клиента", d, True) + "</details>")
+                   + button("delete", "Удалить клиента", d, "Удалить клиента и его логин на VPS? Вернуть нельзя.") + "</details>")
     for sid in [s["id"] for s in servers] + [0]:
         group = groups.get(sid)
         if not group:
@@ -384,6 +384,27 @@ def check_online():
             errors.append(f"{mgmt}: " + ("обнови скрипт на VPS" if "плохой логин" in text else text))
     ONLINE.update(at=datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3))), users=users, stats=stats, errors=errors)
 
+def delete_client(c):
+    """Удаляет логин на VPS, и только если получилось, стирает клиента из панели."""
+    server, login, name = server_by_id(c["server"]), c["login"], c["name"] or c["device"][:8]
+    if server and server["mgmt"] and login:
+        vless = bool(server["wspath"])
+        if any(x["device"] != c["device"] for x in same_login(server, login, vless)):
+            note = f"{name} удалён из панели. Логин {login} на VPS оставлен: им пользуется другой клиент"
+        elif not LOGIN_RE.fullmatch(login):
+            return say(False, f"{name} не удалён: логин {login} панель не обслуживает. Удали его в ASV2, потом сотри логин в карточке, сохрани и удали клиента")
+        else:
+            ok, text = vps(server, "xdel" if vless else "del", login)
+            if not ok:
+                if "неизвестная команда" in text:
+                    text = "обнови на нём скрипт (раздел «Подключить VPS к панели»)"
+                return say(False, f"{name} не удалён: {text}")
+            note = f"{name} удалён из панели, на VPS: {text}"
+    else:
+        note = f"{name} удалён только из панели" + (f". Логин {login} на VPS удали в ASV2" if login else "")
+    q("DELETE FROM clients WHERE device=?", c["device"])
+    FLASH.append("✅ " + note)
+
 def new_password():
     return "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(10))
 
@@ -482,7 +503,8 @@ def admin_action(action, f):
         if server:
             say(*vps(server, "ping"))
     elif action == "delete":
-        q("DELETE FROM clients WHERE device=?", device)
+        for c in q("SELECT * FROM clients WHERE device=?", device):
+            delete_client(c)
     elif action == "forget":
         q("DELETE FROM pending WHERE device=?", device)
     elif action == "delserver":

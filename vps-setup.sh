@@ -11,7 +11,7 @@ ip="$1"; type="$2"; key="$3"
 
 cat > /usr/local/sbin/panel-vpn <<'HELPER'
 #!/bin/bash
-# Единственное, что разрешено ключу панели: ping, stats, add, expire, lock, unlock, xadd, xopen, xlock.
+# Единственное, что разрешено ключу панели: ping, stats, add, expire, lock, unlock, del, xadd, xopen, xlock, xdel.
 set -u
 set -f
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C HOME=/root
@@ -93,6 +93,12 @@ xlock)        # блокировка: подменяем UUID, пользова�
     r=$(cat /proc/sys/kernel/random/uuid)
     xsetuuid "deadbeef-${r#*-}"
     ok "$user заблокирован" ;;
+xdel)         # удаление насовсем
+    [ -n "$(xinfo)" ] || fail "asv2 не ответил"
+    xload || ok "$user уже нет"
+    asv2 del-xray --user "$user" >/dev/null 2>&1 </dev/null
+    xload && fail "asv2 не удалил $user"
+    ok "$user удалён" ;;
 esac
 
 expiry() { getent shadow "$user" | cut -d: -f8; }
@@ -129,6 +135,15 @@ unlock)
     [ "$(state)" = L ] && asv2 unlock-ssh --user "$user" >/dev/null 2>&1 </dev/null
     [ "$(state)" = L ] && fail "не удалось разблокировать $user"
     ok "$user разблокирован" ;;
+del)          # удаление насовсем, открытые сеансы закрываются
+    id "$user" >/dev/null 2>&1 || ok "$user уже нет"
+    vpnuser
+    uid=$(id -u "$user")
+    same=$(getent passwd | awk -F: -v u="$uid" '$3 == u' | wc -l)
+    asv2 del-ssh --user "$user" >/dev/null 2>&1 </dev/null
+    id "$user" >/dev/null 2>&1 && fail "asv2 не удалил $user"
+    [ "$same" = 1 ] && pkill -KILL -U "$uid"
+    ok "$user удалён" ;;
 *) fail "неизвестная команда" ;;
 esac
 HELPER
