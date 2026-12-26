@@ -152,7 +152,7 @@ def page():
                    + '<form method="post" action="/admin/client">' + d + inp("name", "Имя клиента", c["name"]) + options(c["server"])
                    + inp("login", "Логин", c["login"]) + inp("password", "Пароль (для VLESS: UUID)", c["password"]) + paid_input(c["paid"] or "") + "<button>Сохранить</button></form>"
                    + ("<p>⚠️ VPS не отключит этого клиента: впиши его логин из ASV2.</p>" if xmanaged(srv) and not c["login"] else "")
-                   + (f'<label>Ссылка-подписка для iPhone<textarea rows="3" readonly data-sub="/sub/{sub_token(c["device"])}"></textarea></label>'
+                   + (f'<label>Ссылка VLESS<textarea rows="6" readonly onclick="this.select()">{e(vless_link(c, srv))}</textarea></label>'
                       if srv and srv["wspath"] else "")
                    + button("extend", "Оплатил: +90 дней", d, True)
                    + button("block", "Разблокировать" if c["blocked"] else "Заблокировать", d)
