@@ -264,6 +264,47 @@ private fun BatteryRows() {
 }
 """)
 print("OK: battery menu")
+# меню: пункт «Персональный DNS» (сам выключить его приложение не может, Android не разрешает)
+vless_tls(account_kt, "import androidx.compose.material.icons.filled.Refresh\n",
+          "import androidx.compose.material.icons.filled.Dns\nimport androidx.compose.material.icons.filled.Refresh\n")
+vless_tls(account_kt, "            BatteryRows()\n", "            BatteryRows()\n            PrivateDnsRow()\n")
+with open(account_kt, "a", encoding="utf-8") as f:
+    f.write("""
+/** off, opportunistic (автоматически), hostname (свой сервер) или null, если телефон не говорит. */
+private fun privateDnsMode(context: Context): String? = runCatching {
+    android.provider.Settings.Global.getString(context.contentResolver, "private_dns_mode") ?: "opportunistic"
+}.getOrNull()
+
+@Composable
+private fun PrivateDnsRow() {
+    if (android.os.Build.VERSION.SDK_INT < 28) return // раньше Android 9 этой настройки нет
+    val context = LocalContext.current
+    var mode by remember { mutableStateOf(privateDnsMode(context)) }
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.delay(1000)
+            mode = privateDnsMode(context)
+        }
+    }
+    val path = if (android.os.Build.MANUFACTURER.equals("samsung", ignoreCase = true))
+        "Другие настройки → Персональный DNS-сервер → Выключено"
+    else "Персональный DNS-сервер → Выключить"
+    val subtitle = when (mode) {
+        "off" -> "✓ Выключен, всё правильно"
+        "opportunistic" -> "Сейчас: автоматически. Нажмите: " + path
+        "hostname" -> "Сейчас включён. Нажмите: " + path
+        else -> "Нажмите: " + path
+    }
+    RowAction(Icons.Filled.Dns, "Выключить персональный DNS", subtitle) {
+        val opened = listOf(
+            android.provider.Settings.ACTION_WIRELESS_SETTINGS,
+            android.provider.Settings.ACTION_SETTINGS,
+        ).any { action -> runCatching { context.startActivity(android.content.Intent(action)) }.isSuccess }
+        Toast.makeText(context, if (opened) path else "Откройте настройки телефона: " + path, Toast.LENGTH_LONG).show()
+    }
+}
+""")
+print("OK: private dns menu")
 # русский язык (технические строки в журнале остаются на английском)
 RU = {
     "ui/MainActivity.kt": {
