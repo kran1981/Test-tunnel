@@ -368,4 +368,9 @@ print("OK: russian")
 vless_tls("app/src/main/java/com/payloadtunnel/core/Socks5Server.kt",
           "clients.toList().forEach", "java.util.ArrayList(clients).forEach")
 print("OK: share stop")
+# окошко «Настройка» показывать, только если у сервера несколько вариантов
+vless_tls(ui + "Pickers.kt",
+          "if (selected != null) {\n            SelectorField(",
+          "if (selected != null && (entry?.size ?: 0) > 1) {\n            SelectorField(")
+print("OK: one selector")
 print("OK:", name)
