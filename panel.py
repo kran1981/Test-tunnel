@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Панель: серверы, клиенты, выдача конфига приложению."""
-import base64, datetime, hashlib, hmac, html, json, os, secrets, shutil, sqlite3, ssl, subprocess, sys, time
+import base64, datetime, getpass, hashlib, hmac, html, json, os, re, secrets, shutil, socket, sqlite3, smtplib, ssl, string, subprocess, sys, threading, time
+from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -12,6 +13,11 @@ ADMIN = os.environ.get("ADMIN_PASSWORD", "")
 APP_SECRET = os.environ.get("APP_SECRET", "")
 FOREVER = 315360000
 FAILS = {}
+FLASH = []  # сообщения для следующего показа страницы
+SSH = os.environ.get("SSH_BIN", "ssh")
+KEYFILE = os.path.join(os.path.dirname(os.path.abspath(DB)), "id_ed25519")
+SETUP_URL = "https://raw.githubusercontent.com/kran1981/Test-tunnel/main/vps-setup.sh"
+LOGIN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{2,31}")
 
 def q(sql, *args):
     c = sqlite3.connect(DB, timeout=30)
@@ -34,6 +40,8 @@ def init():
     q("CREATE TABLE IF NOT EXISTS clients(device TEXT PRIMARY KEY, name TEXT, server INTEGER, login TEXT, password TEXT, blocked INTEGER DEFAULT 0)")
     if "paid" not in [r["name"] for r in q("PRAGMA table_info(clients)")]:
         q("ALTER TABLE clients ADD COLUMN paid TEXT DEFAULT ''")
+    if "mgmt" not in [r["name"] for r in q("PRAGMA table_info(servers)")]:
+        q("ALTER TABLE servers ADD COLUMN mgmt TEXT DEFAULT ''")
     q("CREATE TABLE IF NOT EXISTS pending(device TEXT PRIMARY KEY, seen REAL)")
 
 def e(v):
@@ -82,17 +90,20 @@ def page():
         return '<label>Сервер<select name="server">' + "".join(
             f'<option value="{s["id"]}"{" selected" if s["id"] == current else ""}>{e(s["name"])}</option>' for s in servers) + "</select></label>"
     def server_form(s):
-        s = s or {"id": "", "name": "", "host": "", "port": 443, "proxy": "", "payload": "", "hostkey": "", "sni": "", "wspath": "", "wshost": ""}
+        s = s or {"id": "", "name": "", "host": "", "port": 443, "proxy": "", "payload": "", "hostkey": "", "sni": "", "wspath": "", "wshost": "", "mgmt": ""}
         return ('<form method="post" action="/admin/server">' + hid("id", s["id"]) + inp("name", "Название", s["name"])
                 + inp("host", "SSH хост", s["host"]) + inp("port", "SSH порт", s["port"]) + inp("proxy", "Прокси host:port", s["proxy"])
                 + inp("sni", "SNI (только для SSL/TLS: прокси и payload оставь пустыми)", s["sni"] or "")
                 + inp("wspath", "VLESS: путь WebSocket (только для VLESS, например /vless)", s["wspath"] or "")
                 + inp("wshost", "VLESS: Host (можно пусто)", s["wshost"] or "")
+                + inp("mgmt", "Управление пользователями: адрес VPS (пусто — выключено)", s["mgmt"] or "")
                 + f'<label>Payload<textarea name="payload" rows="5">{e(s["payload"])}</textarea></label>'
                 + f'<label>Отпечатки ключа (SHA256:...)<textarea name="hostkey" rows="4">{e(s["hostkey"] or "")}</textarea></label><button>Сохранить</button></form>')
     out = ['<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Панель</title><link rel="manifest" href="/manifest.json"><link rel="icon" sizes="192x192" href="/icon-192.png"><link rel="apple-touch-icon" href="/icon-192.png">',
            '<style>body{font:16px sans-serif;margin:16px;max-width:600px}input,textarea,select{display:block;width:100%;box-sizing:border-box;padding:8px;margin:2px 0 8px}button{padding:10px 16px;margin:4px 0}details{border:1px solid #aaa;border-radius:8px;padding:8px;margin:8px 0}</style>',
+           "".join(f'<p style="border:2px solid #888;border-radius:8px;padding:8px">{e(m)}</p>' for m in FLASH),
            "<h2>Новые телефоны</h2>"]
+    FLASH.clear()
     waiting = q("SELECT * FROM pending ORDER BY seen DESC")
     if not waiting:
         out.append("<p>Пусто</p>")
@@ -100,7 +111,9 @@ def page():
         head = f'<details><summary>ID {e(p["device"][:8])}</summary>'
         if servers:
             head += ('<form method="post" action="/admin/client">' + hid("device", p["device"]) + inp("name", "Имя клиента") + options(None)
-                     + inp("login", "Логин") + inp("password", "Пароль (для VLESS: UUID)") + paid_input("") + "<button>Добавить клиента</button></form>")
+                     + inp("login", "Логин") + inp("password", "Пароль (для VLESS: UUID)") + paid_input("")
+                     + '<label><input type="checkbox" name="create" value="1" checked style="display:inline;width:auto"> Создать пользователя на VPS (пароль можно не писать, срок по умолчанию 90 дней)</label>'
+                     + inp("limit", "Лимит устройств на VPS", 1) + "<button>Добавить клиента</button></form>")
         else:
             head += "<p>Сначала добавь сервер.</p>"
         out.append(head + button("forget", "Убрать", hid("device", p["device"]), True) + "</details>")
@@ -115,32 +128,135 @@ def page():
                    + button("delete", "Удалить клиента", d, True) + "</details>")
     out.append("<h2>Серверы</h2>")
     for s in servers:
-        out.append(f'<details><summary>{e(s["name"])}</summary>{server_form(s)}{button("delserver", "Удалить сервер", hid("id", s["id"]), True)}</details>')
+        out.append(f'<details><summary>{e(s["name"])}</summary>{server_form(s)}{button("ping", "Проверить связь с VPS", hid("id", s["id"])) if s["mgmt"] else ""}{button("delserver", "Удалить сервер", hid("id", s["id"]), True)}</details>')
+    try:
+        ensure_key()
+        kind, key = open(KEYFILE + ".pub").read().split()[:2]
+        setup = f"curl -fsSL {SETUP_URL} -o /root/vps-setup.sh && bash /root/vps-setup.sh {panel_ip()} {kind} {key}"
+        out.append('<details><summary>Подключить VPS к панели</summary><p>Выполни на VPS от root один раз:</p>'
+                   f'<textarea rows="6" readonly>{e(setup)}</textarea></details>')
+    except (OSError, ValueError, subprocess.SubprocessError):
+        out.append("<p>Ключ для управления VPS не создан.</p>")
     out.append(f'<details><summary>+ Добавить сервер</summary>{server_form(None)}</details>')
     out.append('<h2>Payload на всех серверах</h2><form method="post" action="/admin/payload" onsubmit="return confirm(\'Заменить на всех?\')"><textarea name="payload" rows="5" required></textarea><button>Сменить на всех</button></form>')
     return "".join(out)
 
+# ---- пользователи на VPS ----
+def managed(s):
+    return s is not None and bool(s["mgmt"]) and not s["wspath"]
+
+def server_by_id(sid):
+    rows = q("SELECT * FROM servers WHERE id=?", sid)
+    return rows[0] if rows else None
+
+def ensure_key():
+    if not os.path.exists(KEYFILE):
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "freeternet-panel", "-f", KEYFILE], check=True)
+
+def panel_ip():
+    if os.environ.get("PANEL_IP"):
+        return os.environ["PANEL_IP"]
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.connect(("1.1.1.1", 53))  # пакеты не отправляются, нужен только свой адрес
+        return sock.getsockname()[0]
+
+def vps(server, *args, stdin=""):
+    """Выполняет команду на VPS. Возвращает (получилось, сообщение)."""
+    m = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9.-]*)(?::([0-9]{1,5}))?", server["mgmt"] or "")
+    if not m:
+        return False, "неверный адрес VPS в поле управления"
+    host, port = m.group(1), m.group(2) or "22"
+    cmd = [SSH, "-4", "-i", KEYFILE, "-p", port, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+           "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=" + os.path.join(os.path.dirname(KEYFILE), "known_hosts"),
+           "root@" + host, " ".join(args)]
+    try:
+        ensure_key()
+        r = subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=90)
+    except (OSError, subprocess.SubprocessError) as err:
+        return False, f"нет связи с VPS ({type(err).__name__})"
+    for line in reversed(r.stdout.splitlines()):
+        if line.startswith(("PANEL_OK ", "PANEL_ERR ")):
+            tag, _, text = line.partition(" ")
+            return tag == "PANEL_OK", text
+    lines = r.stderr.strip().splitlines()
+    return False, "нет связи с VPS: " + (lines[-1][:200] if lines else "сервер не подключён к панели")
+
+def say(ok, text):
+    FLASH.append(("✅ " if ok else "❌ VPS: ") + text)
+
+def sync(server, login):
+    """Приводит пользователя VPS в соответствие со всеми записями панели с этим логином."""
+    if not managed(server) or not login:
+        return
+    if not LOGIN_RE.fullmatch(login):
+        return say(False, "такой логин панель не может обслуживать: " + login)
+    rows = q("SELECT c.* FROM clients c JOIN servers s ON s.id=c.server WHERE s.mgmt=? AND c.login=?", server["mgmt"], login)
+    if not rows:
+        return
+    active = [c for c in rows if not c["blocked"] and not expired(c)]
+    if not active:
+        return say(*vps(server, "lock", login))
+    dates = [c["paid"] for c in active]
+    if all(dates):  # на VPS дата отключения — на день позже оплаченной
+        off = datetime.date.fromisoformat(max(dates)) + datetime.timedelta(days=1)
+        ok, text = vps(server, "expire", login, off.isoformat())
+        if not ok:
+            return say(ok, text)
+    say(*vps(server, "unlock", login))
+
+def new_password():
+    return "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(10))
+
 def admin_action(action, f):
     device = f.get("device", "")
     if action == "server":
-        vals = (f.get("name", ""), f.get("host", "").strip(), int(f.get("port") or 22), f.get("proxy", "").strip(), f.get("payload", "").strip(), f.get("hostkey", "").strip(), f.get("sni", "").strip(), f.get("wspath", "").strip(), f.get("wshost", "").strip())
+        vals = (f.get("name", ""), f.get("host", "").strip(), int(f.get("port") or 22), f.get("proxy", "").strip(), f.get("payload", "").strip(), f.get("hostkey", "").strip(), f.get("sni", "").strip(), f.get("wspath", "").strip(), f.get("wshost", "").strip(), f.get("mgmt", "").strip())
         if f.get("id"):
-            q("UPDATE servers SET name=?,host=?,port=?,proxy=?,payload=?,hostkey=?,sni=?,wspath=?,wshost=? WHERE id=?", *vals, int(f["id"]))
+            q("UPDATE servers SET name=?,host=?,port=?,proxy=?,payload=?,hostkey=?,sni=?,wspath=?,wshost=?,mgmt=? WHERE id=?", *vals, int(f["id"]))
         else:
-            q("INSERT INTO servers(name,host,port,proxy,payload,hostkey,sni,wspath,wshost) VALUES(?,?,?,?,?,?,?,?,?)", *vals)
+            q("INSERT INTO servers(name,host,port,proxy,payload,hostkey,sni,wspath,wshost,mgmt) VALUES(?,?,?,?,?,?,?,?,?,?)", *vals)
     elif action == "client":
+        server = server_by_id(int(f["server"]))
+        login, password, paid = f.get("login", "").strip(), f.get("password", ""), paid_date(f.get("paid"))
+        is_new = not q("SELECT 1 FROM clients WHERE device=?", device)
+        if is_new and f.get("create") and managed(server):
+            if not LOGIN_RE.fullmatch(login):
+                return say(False, "логин: латинские буквы и цифры, от 3 знаков")
+            password = password or new_password()
+            if not re.fullmatch(r"[A-Za-z0-9]{4,64}", password):
+                return say(False, "пароль: только латинские буквы и цифры, от 4 знаков")
+            paid = paid or (today() + datetime.timedelta(days=90)).isoformat()
+            days = (datetime.date.fromisoformat(paid) - today()).days + 1
+            if not 1 <= days <= 3660:
+                return say(False, "проверь дату «Оплачен до»")
+            try:
+                limit = max(1, min(int(f.get("limit") or 1), 100))
+            except ValueError:
+                limit = 1
+            ok, text = vps(server, "add", login, str(days), str(limit), stdin=password + "\n")
+            say(ok, text)
+            if not ok:
+                return
         q("INSERT INTO clients(device,name,server,login,password,paid) VALUES(?,?,?,?,?,?) ON CONFLICT(device) DO UPDATE SET "
           "name=excluded.name,server=excluded.server,login=excluded.login,password=excluded.password,paid=excluded.paid",
-          device, f.get("name", ""), int(f["server"]), f.get("login", "").strip(), f.get("password", ""), paid_date(f.get("paid")))
+          device, f.get("name", ""), int(f["server"]), login, password, paid)
         q("DELETE FROM pending WHERE device=?", device)
+        sync(server, login)
     elif action == "extend":
         for c in q("SELECT * FROM clients WHERE device=?", device):
             start = today()
             if c["paid"] and c["paid"] > start.isoformat():
                 start = datetime.date.fromisoformat(c["paid"])
             q("UPDATE clients SET paid=?, blocked=0 WHERE device=?", (start + datetime.timedelta(days=90)).isoformat(), device)
+            sync(server_by_id(c["server"]), c["login"])
     elif action == "block":
         q("UPDATE clients SET blocked=1-blocked WHERE device=?", device)
+        for c in q("SELECT * FROM clients WHERE device=?", device):
+            sync(server_by_id(c["server"]), c["login"])
+    elif action == "ping":
+        server = server_by_id(int(f["id"]))
+        if server:
+            say(*vps(server, "ping"))
     elif action == "delete":
         q("DELETE FROM clients WHERE device=?", device)
     elif action == "forget":
@@ -149,6 +265,51 @@ def admin_action(action, f):
         q("DELETE FROM servers WHERE id=?", int(f["id"]))
     elif action == "payload" and f.get("payload", "").strip():
         q("UPDATE servers SET payload=? WHERE COALESCE(sni,'')='' AND COALESCE(wspath,'')=''", f["payload"].strip())
+
+# ---- письма о входах ----
+SMTP_HOSTS = {"gmail.com": "smtp.gmail.com", "mail.ru": "smtp.mail.ru", "bk.ru": "smtp.mail.ru", "inbox.ru": "smtp.mail.ru",
+              "list.ru": "smtp.mail.ru", "yandex.ru": "smtp.yandex.ru", "yandex.by": "smtp.yandex.ru", "ya.ru": "smtp.yandex.ru"}
+SEEN = {}   # (событие, IP) -> время последнего обращения или письма
+SENT = []   # время отправленных писем, чтобы не засыпать ящик
+
+def smtp_host(address):
+    return os.environ.get("SMTP_HOST") or SMTP_HOSTS.get(address.rsplit("@", 1)[-1].lower(), "")
+
+def send_mail(subject, text):
+    user, password = os.environ.get("MAIL_USER", ""), os.environ.get("MAIL_PASSWORD", "")
+    msg = EmailMessage()
+    msg["Subject"], msg["From"], msg["To"] = subject, user, os.environ.get("MAIL_TO") or user
+    msg.set_content(text)
+    with smtplib.SMTP_SSL(smtp_host(user), 465, timeout=20, context=ssl.create_default_context()) as smtp:
+        smtp.login(user, password)
+        smtp.send_message(msg)
+
+def send_quietly(subject, text):
+    try:
+        send_mail(subject, text)
+    except Exception as err:  # почта не должна ломать панель
+        print("письмо не отправлено:", type(err).__name__, flush=True)
+
+def notify(kind, ip, agent, subject):
+    """Одно письмо на IP: о входе — после 30 минут тишины, о неудаче — не чаще раза в 15 минут."""
+    if not os.environ.get("MAIL_USER"):
+        return
+    now = time.time()
+    last = SEEN.get((kind, ip), 0)
+    quiet = 1800 if kind == "login" else 900
+    if now - last < quiet:
+        if kind == "login":
+            SEEN[(kind, ip)] = now
+        return
+    SENT[:] = [t for t in SENT if now - t < 3600]
+    if kind != "login":  # чужие попытки не должны вытеснить письмо о настоящем входе
+        if len(SENT) >= 20:
+            return
+        SENT.append(now)
+    SEEN[(kind, ip)] = now
+    when = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3)))
+    text = f"{subject}\n\nВремя (Минск): {when:%d.%m.%Y %H:%M:%S}\nIP: {ip}\nУстройство: {agent[:200]}\n\nЕсли это не ты, смени пароль панели."
+    threading.Thread(target=send_quietly, args=(subject, text), daemon=True).start()
 
 class H(BaseHTTPRequestHandler):
     timeout = 30
@@ -182,14 +343,17 @@ class H(BaseHTTPRequestHandler):
         if time.time() - since > 900:
             count, since = 0, time.time()
         if count >= 10:
+            notify("locked", ip, self.headers.get("User-Agent", ""), "Панель: подбор пароля, IP заблокирован на 15 минут")
             self.send(429, b"wait 15 min", "text/plain")
             return False
         given = self.headers.get("Authorization", "")
         good = "Basic " + base64.b64encode(f"admin:{ADMIN}".encode()).decode()
         if ADMIN and hmac.compare_digest(given.encode(), good.encode()):
+            notify("login", ip, self.headers.get("User-Agent", ""), "Панель: вход выполнен")
             return True
         if given:
             FAILS[ip] = (count + 1, since)
+            notify("fail", ip, self.headers.get("User-Agent", ""), "Панель: НЕВЕРНЫЙ пароль")
         self.send(401, b"login required", "text/plain", [("WWW-Authenticate", 'Basic realm="panel"')])
         return False
 
@@ -296,5 +460,32 @@ def install():
     print(f"\nПанель: https://{DOMAIN}/admin\nЛогин: admin")
     print(next(l for l in open("/opt/panel/env") if l.startswith("ADMIN")).strip())
 
+def setup_mail():
+    path = "/opt/panel/env"
+    lines = [l for l in open(path).read().splitlines() if not l.startswith(("MAIL_", "SMTP_HOST="))]
+    user = input("Почта, с которой слать (например name@gmail.com): ").strip()
+    password = getpass.getpass("Пароль приложения (при вводе не виден): ").replace(" ", "")
+    to = input("Куда слать (Enter — на эту же почту): ").strip() or user
+    os.environ.update(MAIL_USER=user, MAIL_PASSWORD=password, MAIL_TO=to)
+    if not smtp_host(user):
+        host = input("SMTP-сервер этой почты (порт 465): ").strip()
+        os.environ["SMTP_HOST"] = host
+        lines.append("SMTP_HOST=" + host)
+    try:
+        send_mail("Панель: проверка", "Уведомления о входах включены.")
+    except Exception as err:
+        sys.exit(f"Не получилось отправить: {type(err).__name__}: {err}\nНастройки не сохранены.")
+    lines += [f"MAIL_USER={user}", f"MAIL_PASSWORD={password}", f"MAIL_TO={to}"]
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    subprocess.run(["systemctl", "restart", "panel"], check=True)
+    print("Готово. Проверочное письмо отправлено на " + to)
+
 if __name__ == "__main__":
-    install() if sys.argv[1:] == ["install"] else serve()
+    command = sys.argv[1:]
+    if command == ["install"]:
+        install()
+    elif command == ["mail"]:
+        setup_mail()
+    else:
+        serve()
