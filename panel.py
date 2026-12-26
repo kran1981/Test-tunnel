@@ -119,9 +119,12 @@ def page():
         out.append(head + button("forget", "Убрать", hid("device", p["device"]), True) + "</details>")
     by_id = {s["id"]: s for s in servers}
     out.append("<h2>Клиенты</h2>")
-    out.append('<input id="find" type="search" placeholder="Поиск: ID, имя, логин, сервер" autocomplete="off" autocapitalize="off">')
     in_app = app_online()
     out.append(f"<p>🟢 Сейчас подключено через приложение: <b>{len(in_app)}</b></p>")
+    for c in q("SELECT * FROM clients ORDER BY name"):
+        if c["device"] in in_app:
+            srv = by_id.get(c["server"])
+            out.append(f'<p>🟢 {e(c["name"])} (ID {e(c["device"][:8])}) · <b>{e(srv["name"] if srv else "сервер удалён")}</b></p>')
     out.append(button("online", "Обновить и показать нагрузку"))
     if ONLINE["at"]:
         total = sum(len(u) for u in ONLINE["users"].values())
@@ -137,6 +140,7 @@ def page():
                        f'SSH на VPS: {len(ONLINE["users"].get(mgmt, ()))} · через приложение: {from_app} · клиентов в панели: {assigned}<br>'
                        f'Процессор {cpu}% · память {mem}%<br>'
                        f'Трафик: приём {rx / 1000:.1f} · отдача {tx / 1000:.1f} Мбит/с</p>')
+    out.append('<input id="find" type="search" placeholder="Поиск: ID, имя, логин, сервер" autocomplete="off" autocapitalize="off">')
     for c in q("SELECT * FROM clients ORDER BY name"):
         d = hid("device", c["device"])
         srv = by_id.get(c["server"])
@@ -237,7 +241,8 @@ SEEN = {}  # ID -> когда приложение последний раз с�
 def app_online():
     """ID клиентов, чьё приложение отметилось за последние 90 секунд (любой тип, и VLESS)."""
     limit = time.time() - 90
-    return {device for device, at in list(SEEN.items()) if at >= limit}
+    known = {c["device"] for c in q("SELECT * FROM clients") if not c["blocked"] and not expired(c)}
+    return {device for device, at in list(SEEN.items()) if at >= limit and device in known}
 
 def check_online():
     """Спрашивает все подключённые VPS, какие пользователи сейчас в сети (одновременно)."""
