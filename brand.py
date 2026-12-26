@@ -373,4 +373,14 @@ vless_tls(ui + "Pickers.kt",
           "if (selected != null) {\n            SelectorField(",
           "if (selected != null && (entry?.size ?: 0) > 1) {\n            SelectorField(")
 print("OK: one selector")
+# не показывать клиенту, как он подключается (тип и адрес сервера)
+pickers = ui + "Pickers.kt"
+vless_tls(pickers, 'fun detail(p: Profile) = if (hideDetails) "" else p.mode.shortDescription() + " · " + p.sshHost',
+                   'fun detail(@Suppress("UNUSED_PARAMETER") p: Profile) = ""')
+vless_tls(pickers, 'selected?.mode?.shortDescription() ?: "Нажмите, чтобы выбрать"',
+                   'if (selected != null) "" else "Нажмите, чтобы выбрать"')
+vless_tls(pickers, 'else if (hideDetails) "" else first.mode.shortDescription(),', 'else "",')
+vless_tls(pickers, "Text(subtitle, color = TextSecondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)\n                }\n                Icon(Icons.Filled.KeyboardArrowDown",
+                   "if (subtitle.isNotEmpty()) Text(subtitle, color = TextSecondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)\n                }\n                Icon(Icons.Filled.KeyboardArrowDown")
+print("OK: hide details")
 print("OK:", name)
