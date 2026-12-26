@@ -3,7 +3,7 @@
 import base64, datetime, getpass, hashlib, hmac, html, json, os, re, secrets, shutil, socket, sqlite3, smtplib, ssl, string, subprocess, sys, threading, time
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, quote, urlencode
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 DOMAIN = "panel.krancardinalcommerce.com"
@@ -151,11 +151,23 @@ def page():
         out.append(f'<details data-s="{e(search)}"><summary>{mark}{e(c["name"])} (ID {e(c["device"][:8])}) · <b>{e(server_name)}</b>{e(status(c))}</summary>'
                    + '<form method="post" action="/admin/client">' + d + inp("name", "Имя клиента", c["name"]) + options(c["server"])
                    + inp("login", "Логин", c["login"]) + inp("password", "Пароль (для VLESS: UUID)", c["password"]) + paid_input(c["paid"] or "") + "<button>Сохранить</button></form>"
+                   + ("<p>⚠️ VPS не отключит этого клиента: впиши его логин из ASV2.</p>" if xmanaged(srv) and not c["login"] else "")
+                   + (f'<label>Ссылка-подписка для iPhone<textarea rows="3" readonly data-sub="/sub/{sub_token(c["device"])}"></textarea></label>'
+                      if srv and srv["wspath"] else "")
                    + button("extend", "Оплатил: +90 дней", d, True)
                    + button("block", "Разблокировать" if c["blocked"] else "Заблокировать", d)
                    + button("delete", "Удалить клиента", d, True) + "</details>")
     out.append("<script>document.getElementById('find').oninput=function(){var t=this.value.trim().toLowerCase();"
                "document.querySelectorAll('details[data-s]').forEach(function(x){x.style.display=x.dataset.s.indexOf(t)<0?'none':''})}</script>")
+    out.append("<script>document.querySelectorAll('textarea[data-sub]').forEach(function(x){x.value=location.origin+x.dataset.sub})</script>")
+    vless = [s for s in servers if s["wspath"]]
+    if vless:
+        out.append('<details><summary>+ Добавить iPhone-клиента (VLESS)</summary><form method="post" action="/admin/iphone">'
+                   + inp("name", "Имя клиента") + '<label>Сервер<select name="server">'
+                   + "".join(f'<option value="{s["id"]}">{e(s["name"])}</option>' for s in vless)
+                   + "</select></label>" + inp("login", "Логин в ASV2") + inp("password", "UUID (для нового можно пусто)") + paid_input("")
+                   + '<label><input type="checkbox" name="create" value="1" checked style="display:inline;width:auto"> Создать пользователя на VPS (если уже есть, сними)</label>'
+                   + "<button>Добавить</button></form></details>")
     out.append("<h2>Серверы</h2>")
     for s in servers:
         out.append(f'<details><summary>{e(s["name"])}</summary>{server_form(s)}{button("ping", "Проверить связь с VPS", hid("id", s["id"])) if s["mgmt"] else ""}{button("delserver", "Удалить сервер", hid("id", s["id"]), True)}</details>')
@@ -174,6 +186,29 @@ def page():
 # ---- пользователи на VPS ----
 def managed(s):
     return s is not None and bool(s["mgmt"]) and not s["wspath"]
+
+def xmanaged(s):
+    return s is not None and bool(s["mgmt"]) and bool(s["wspath"])
+
+# ---- подписка для iPhone (только VLESS) ----
+def sub_token(device):
+    return hmac.new(APP_SECRET.encode(), ("sub:" + device).encode(), hashlib.sha256).hexdigest()[:32]
+
+def vless_link(c, s):
+    sni = s["sni"] or s["host"]
+    params = urlencode({"encryption": "none", "security": "tls", "sni": sni, "type": "ws",
+                        "host": s["wshost"] or sni, "path": s["wspath"]})
+    return f'vless://{c["password"].strip()}@{s["host"]}:{s["port"]}?{params}#{quote(s["name"])}'
+
+def subscription(token):
+    """Подписка по секретной ссылке: None — ссылки нет, пустая — доступ закрыт."""
+    for c in q("SELECT * FROM clients"):
+        if hmac.compare_digest(sub_token(c["device"]).encode(), token.encode()):
+            rows = q("SELECT * FROM servers WHERE id=?", c["server"])
+            if c["blocked"] or expired(c) or not rows or not rows[0]["wspath"]:
+                return ""
+            return base64.b64encode(vless_link(c, rows[0]).encode()).decode()
+    return None
 
 def server_by_id(sid):
     rows = q("SELECT * FROM servers WHERE id=?", sid)
@@ -214,13 +249,56 @@ def vps(server, *args, stdin="", timeout=90):
 def say(ok, text):
     FLASH.append(("✅ " if ok else "❌ VPS: ") + text)
 
-def sync(server, login):
+def same_login(server, login, vless):
+    cond = "<> ''" if vless else "= ''"
+    return q(f"SELECT c.* FROM clients c JOIN servers s ON s.id=c.server WHERE s.mgmt=? AND c.login=? AND COALESCE(s.wspath,''){cond}", server["mgmt"], login)
+
+def xsync(server, login, recreate=False):
+    """То же для VLESS: закрытому клиенту на VPS подменяется UUID, открытому возвращается свой."""
+    if not xmanaged(server) or not login:
+        return
+    if not LOGIN_RE.fullmatch(login):
+        return say(False, "такой логин панель не может обслуживать: " + login)
+    rows = same_login(server, login, True)
+    if not rows:
+        return
+    active = [c for c in rows if not c["blocked"] and not expired(c)]
+    if not active:
+        return say(*vps(server, "xlock", login))
+    dates = [c["paid"] for c in active]
+    off = (datetime.date.fromisoformat(max(dates)) + datetime.timedelta(days=1)).isoformat() if all(dates) else "-"
+    say(*vps(server, "xopen", login, off, "create" if recreate else "keep", stdin=active[0]["password"].strip() + "\n"))
+
+def lock_expired():
+    """Отключает на VPS VLESS-клиентов с истёкшим сроком (для SSH это делает сам VPS)."""
+    done = set()
+    for c in q("SELECT c.*, s.mgmt, s.wspath FROM clients c JOIN servers s ON s.id=c.server"):
+        key = (c["mgmt"], c["login"])
+        if key in done or not expired(c) or not xmanaged(c) or not LOGIN_RE.fullmatch(c["login"] or ""):
+            continue
+        done.add(key)
+        if all(x["blocked"] or expired(x) for x in same_login(c, c["login"], True)):
+            ok, text = vps(c, "xlock", c["login"])
+            if not ok:
+                FLASH.append(f"❌ VPS: не отключён {c['login']}: {text}")
+
+def hourly():
+    while True:
+        try:
+            lock_expired()
+        except Exception as err:
+            print("lock_expired:", err, flush=True)
+        time.sleep(3600)
+
+def sync(server, login, recreate=False):
     """Приводит пользователя VPS в соответствие со всеми записями панели с этим логином."""
+    if server is not None and server["wspath"]:
+        return xsync(server, login, recreate)
     if not managed(server) or not login:
         return
     if not LOGIN_RE.fullmatch(login):
         return say(False, "такой логин панель не может обслуживать: " + login)
-    rows = q("SELECT c.* FROM clients c JOIN servers s ON s.id=c.server WHERE s.mgmt=? AND c.login=?", server["mgmt"], login)
+    rows = same_login(server, login, False)
     if not rows:
         return
     active = [c for c in rows if not c["blocked"] and not expired(c)]
@@ -273,6 +351,22 @@ def check_online():
 def new_password():
     return "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(10))
 
+def create_vless(server, login, uuid, paid):
+    """Создаёт VLESS-пользователя на VPS, возвращает его UUID или пустую строку."""
+    if not LOGIN_RE.fullmatch(login):
+        say(False, "логин: латинские буквы и цифры, от 3 знаков")
+        return ""
+    days = (datetime.date.fromisoformat(paid) - today()).days + 1
+    if not 1 <= days <= 3660:
+        say(False, "проверь дату «Оплачен до»")
+        return ""
+    ok, text = vps(server, "xadd", login, str(days), stdin=uuid.strip() + "\n")
+    if ok and text.startswith("uuid "):
+        say(True, "создан " + login)
+        return text.split()[1]
+    say(False, text)
+    return ""
+
 def admin_action(action, f):
     device = f.get("device", "")
     if action == "server":
@@ -285,7 +379,12 @@ def admin_action(action, f):
         server = server_by_id(int(f["server"]))
         login, password, paid = f.get("login", "").strip(), f.get("password", ""), paid_date(f.get("paid"))
         is_new = not q("SELECT 1 FROM clients WHERE device=?", device)
-        if is_new and f.get("create") and managed(server):
+        if is_new and f.get("create") and xmanaged(server):
+            paid = paid or (today() + datetime.timedelta(days=90)).isoformat()
+            password = create_vless(server, login, password, paid)
+            if not password:
+                return
+        elif is_new and f.get("create") and managed(server):
             if not LOGIN_RE.fullmatch(login):
                 return say(False, "логин: латинские буквы и цифры, от 3 знаков")
             password = password or new_password()
@@ -308,13 +407,32 @@ def admin_action(action, f):
           device, f.get("name", ""), int(f["server"]), login, password, paid)
         q("DELETE FROM pending WHERE device=?", device)
         sync(server, login)
+    elif action == "iphone":
+        server, password = server_by_id(int(f["server"])), f.get("password", "").strip()
+        if not server or not server["wspath"]:
+            return FLASH.append("❌ Выбери VLESS-сервер")
+        login, paid = f.get("login", "").strip(), paid_date(f.get("paid"))
+        create = bool(f.get("create")) and xmanaged(server)
+        if (password or not create) and not re.fullmatch(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", password):
+            return FLASH.append("❌ Это не UUID: скопируй его из ASV2 целиком")
+        name = f.get("name", "").strip() or "iPhone"
+        if create:
+            paid = paid or (today() + datetime.timedelta(days=90)).isoformat()
+            password = create_vless(server, login, password, paid)
+            if not password:
+                return
+        q("INSERT INTO clients(device,name,server,login,password,paid) VALUES(?,?,?,?,?,?)",
+          "ios" + secrets.token_hex(7), name, int(f["server"]), login, password, paid)
+        if not create:
+            sync(server, login)
+        FLASH.append(f"✅ Добавлен {name}. Открой его в списке клиентов: там ссылка для iPhone.")
     elif action == "extend":
         for c in q("SELECT * FROM clients WHERE device=?", device):
             start = today()
             if c["paid"] and c["paid"] > start.isoformat():
                 start = datetime.date.fromisoformat(c["paid"])
             q("UPDATE clients SET paid=?, blocked=0 WHERE device=?", (start + datetime.timedelta(days=90)).isoformat(), device)
-            sync(server_by_id(c["server"]), c["login"])
+            sync(server_by_id(c["server"]), c["login"], True)
     elif action == "block":
         q("UPDATE clients SET blocked=1-blocked WHERE device=?", device)
         for c in q("SELECT * FROM clients WHERE device=?", device):
@@ -449,6 +567,11 @@ class H(BaseHTTPRequestHandler):
             return self.js({"name": "Панель", "short_name": "Панель", "start_url": "/admin", "display": "standalone",
                             "background_color": "#ffffff", "theme_color": "#0a0a32",
                             "icons": [{"src": f"/icon-{n}.png", "sizes": f"{n}x{n}", "type": "image/png"} for n in (192, 512)]})
+        if self.path.startswith("/sub/"):
+            body = subscription(self.path[5:].split("?")[0])
+            if body is None:
+                return self.send(404)
+            return self.send(200, body.encode(), "text/plain; charset=utf-8")
         if self.path == "/api/v1/configs":
             c = self.client()
             if not c:
@@ -518,6 +641,7 @@ def serve():
     server = Server(("0.0.0.0", PORT), H)
     server.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server.context.load_cert_chain(os.environ.get("CERT", live + "/fullchain.pem"), os.environ.get("KEY", live + "/privkey.pem"))
+    threading.Thread(target=hourly, daemon=True).start()
     server.serve_forever()
 
 def install():

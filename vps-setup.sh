@@ -11,7 +11,7 @@ ip="$1"; type="$2"; key="$3"
 
 cat > /usr/local/sbin/panel-vpn <<'HELPER'
 #!/bin/bash
-# Единственное, что разрешено ключу панели: ping, stats, add, expire, lock, unlock.
+# Единственное, что разрешено ключу панели: ping, stats, add, expire, lock, unlock, xadd, xopen, xlock.
 set -u
 set -f
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C HOME=/root
@@ -39,6 +39,62 @@ vpnuser() {   # не даём трогать системные и админс�
     id -nG "$user" | tr ' ' '\n' | grep -qxE 'root|sudo|wheel|admin' && fail "$user — учётка администратора"
     return 0
 }
+# ---- VLESS (Xray) пользователи asv2 ----
+UUID_RE='^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
+xinfo() { asv2 detail-xray --user "$user" 2>/dev/null </dev/null | sed 's/\x1b\[[0-9;]*m//g'; }
+xfield() { printf '%s\n' "$info" | sed -n "s/^ *$1 *: *\([^ ]*\).*/\1/p" | head -1; }
+xload() {   # читает пользователя; 1 — такого нет
+    info=$(xinfo); cur=$(xfield UUID); until=$(xfield Expired)
+    [ -n "$cur" ] || return 1
+    printf '%s\n' "$info" | grep -q '\[vless/' || fail "$user — не VLESS"
+    return 0
+}
+xsetuuid() {
+    asv2 change-uuid --user "$user" --uuid "$1" >/dev/null 2>&1 </dev/null
+    xload && [ "${cur,,}" = "${1,,}" ] || fail "asv2 не сменил UUID"
+}
+xcreate() {   # $1 = дней
+    asv2 add-vless --user "$user" --days "$1" --net ws >/dev/null 2>&1 </dev/null
+    xload || fail "asv2 не создал VLESS-пользователя"
+}
+
+case "${op:-}" in
+xadd)         # a1 = дней, на входе UUID (можно пусто)
+    [[ ${a1:-} =~ ^[0-9]{1,4}$ ]] || fail "неверный срок"
+    read -r want || true
+    [[ -z ${want:-} || $want =~ $UUID_RE ]] || fail "неверный UUID"
+    xload && fail "пользователь $user уже есть на VPS: сними галочку «Создать на VPS»"
+    xcreate "$a1"
+    [ -z "${want:-}" ] || xsetuuid "$want"
+    ok "uuid $cur" ;;
+xopen)        # a1 = дата отключения или «-», a2 = create/keep, на входе UUID
+    read -r want || true
+    [[ ${want:-} =~ $UUID_RE ]] || fail "неверный UUID"
+    [[ ${a1:-} =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2}|-)$ ]] || fail "неверная дата"
+    if ! xload; then
+        [ "${a2:-}" = create ] && [ "$a1" != - ] || fail "VLESS-пользователя $user нет на VPS"
+        days=$(( ($(date -d "$a1" +%s) - $(date -d "$(date +%F)" +%s)) / 86400 ))
+        (( days >= 1 )) || fail "дата уже прошла"
+        xcreate "$days"
+    fi
+    if [ "$a1" != - ] && [[ $until < $a1 ]]; then
+        base=$(date +%F); [[ $until > $base ]] && base=$until
+        add=$(( ($(date -u -d "$a1" +%s) - $(date -u -d "$base" +%s)) / 86400 ))
+        asv2 renew-xray --user "$user" --days "$add" >/dev/null 2>&1 </dev/null
+        xload || fail "пользователь пропал после продления"
+        [[ $until < $a1 ]] && fail "срок не продлился (на VPS до $until)"
+    fi
+    note="$user открыт, на VPS до $until"
+    if [ "${cur,,}" != "${want,,}" ]; then xsetuuid "$want"; note="$note, UUID из панели восстановлен"; fi
+    ok "$note" ;;
+xlock)        # блокировка: подменяем UUID, пользователь в asv2 остаётся
+    xload || ok "$user нет на VPS"
+    [[ $cur == deadbeef-* ]] && ok "$user уже заблокирован"
+    r=$(cat /proc/sys/kernel/random/uuid)
+    xsetuuid "deadbeef-${r#*-}"
+    ok "$user заблокирован" ;;
+esac
+
 expiry() { getent shadow "$user" | cut -d: -f8; }
 state() { passwd -S "$user" | awk '{print $2}'; }
 
