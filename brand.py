@@ -699,7 +699,13 @@ print("OK: UDP calls")
 # сообщение о новой версии: номер объявляется в version.txt в корне репозитория
 vless_tls(ui + "MainActivity.kt",
           "if (compromised()) killApp()\n",
-          "if (compromised()) killApp()\n        checkUpdate()\n")
+          "if (compromised()) killApp()\n        checkUpdate()\n"
+          "        if (waitingPermission > 0) {\n"
+          "            val version = waitingPermission\n"
+          "            waitingPermission = 0\n"
+          "            if (android.os.Build.VERSION.SDK_INT >= 26 && packageManager.canRequestPackageInstalls()) startUpdate(version)\n"
+          "        }\n")
+edit(MAIN / "AndroidManifest.xml", r"<application", '<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n\n    <application')
 vless_tls(ui + "MainActivity.kt",
           "    private fun compromised(): Boolean",
           r'''    private var updateCheckedAt = 0L
@@ -727,19 +733,133 @@ vless_tls(ui + "MainActivity.kt",
         }
     }
 
+    private var updating = false
+    private var waitingPermission = 0
+
     private fun showUpdate(version: Int) {
-        if (isFinishing || isDestroyed || updateDialog?.isShowing == true) return
-        val link = "https://github.com/kran1981/Test-tunnel/releases/download/v1.0.$version/PayloadTunnel-v1.0.$version.apk"
+        if (isFinishing || isDestroyed || updating || updateDialog?.isShowing == true) return
         updateDialog = android.app.AlertDialog.Builder(this)
             .setTitle("Вышла новая версия")
-            .setMessage("Скачайте файл, откройте его и нажмите «Обновить». Старое приложение не удаляйте.")
-            .setPositiveButton("Обновить") { _, _ ->
-                runCatching {
-                    startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(link)))
-                }.onFailure { Toast.makeText(this, "Не найден браузер", Toast.LENGTH_LONG).show() }
-            }
+            .setMessage("Приложение скачает её само. Когда появится вопрос, нажмите «Обновить» или «Установить».")
+            .setPositiveButton("Обновить") { _, _ -> startUpdate(version) }
             .setNegativeButton("Позже", null)
             .show()
+    }
+
+    private fun startUpdate(version: Int) {
+        if (android.os.Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+            waitingPermission = version
+            Toast.makeText(this, "Включите «Разрешить из этого источника» и вернитесь назад", Toast.LENGTH_LONG).show()
+            val opened = runCatching {
+                startActivity(android.content.Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    android.net.Uri.parse("package:$packageName")))
+            }.isSuccess
+            if (opened) return
+            waitingPermission = 0
+        }
+        if (updating) return
+        updating = true
+        val progress = android.app.AlertDialog.Builder(this)
+            .setTitle("Обновление")
+            .setMessage("Скачивание…")
+            .setCancelable(false)
+            .show()
+        val app = applicationContext
+        val link = "https://github.com/kran1981/Test-tunnel/releases/download/v1.0.$version/PayloadTunnel-v1.0.$version.apk"
+        kotlin.concurrent.thread(isDaemon = true) {
+            val error = runCatching {
+                downloadAndInstall(app, link) { percent -> runOnUiThread { progress.setMessage("Скачано $percent%") } }
+            }.exceptionOrNull()
+            runOnUiThread {
+                updating = false
+                runCatching { progress.dismiss() }
+                if (error != null) Toast.makeText(app, "Не удалось обновить. Проверьте интернет и откройте приложение снова.", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    /** Through the tunnel when it is up, otherwise (or if that fails) directly. */
+    private fun openDownload(link: String): java.net.HttpURLConnection {
+        val state = TunnelStatus.state.value
+        val routes = buildList {
+            if (state.status == Status.CONNECTED && state.socksPort > 0) {
+                add(java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress("127.0.0.1", state.socksPort)))
+            }
+            add(java.net.Proxy.NO_PROXY)
+        }
+        var failure: Exception = java.io.IOException("download failed")
+        for (route in routes) {
+            try {
+                val c = java.net.URL(link).openConnection(route) as java.net.HttpURLConnection
+                c.connectTimeout = 15_000
+                c.readTimeout = 30_000
+                if (c.responseCode == 200) return c
+                c.disconnect()
+            } catch (e: Exception) {
+                failure = e
+            }
+        }
+        throw failure
+    }
+
+    private fun downloadAndInstall(app: android.content.Context, link: String, onProgress: (Int) -> Unit) {
+        val connection = openDownload(link)
+        val installer = app.packageManager.packageInstaller
+        val params = android.content.pm.PackageInstaller.SessionParams(
+            android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+        params.setAppPackageName(app.packageName)
+        val id = installer.createSession(params)
+        var committed = false
+        try {
+            installer.openSession(id).use { session ->
+                val total = connection.contentLength.toLong()
+                session.openWrite("update.apk", 0, -1).use { out ->
+                    connection.inputStream.use { input ->
+                        val buffer = ByteArray(64 * 1024)
+                        var done = 0L
+                        var shown = -1
+                        while (true) {
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            out.write(buffer, 0, n)
+                            done += n
+                            val percent = if (total > 0) (done * 100 / total).toInt() else 0
+                            if (percent != shown) { shown = percent; onProgress(percent) }
+                        }
+                        if (total > 0 && done != total) throw java.io.IOException("incomplete")
+                    }
+                    session.fsync(out)
+                }
+                val action = app.packageName + ".UPDATE_STATUS"
+                val receiver = object : android.content.BroadcastReceiver() {
+                    override fun onReceive(context: android.content.Context, intent: android.content.Intent) {
+                        val status = intent.getIntExtra(android.content.pm.PackageInstaller.EXTRA_STATUS, -999)
+                        if (status == android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                            @Suppress("DEPRECATION")
+                            val confirm = intent.getParcelableExtra<android.content.Intent>(android.content.Intent.EXTRA_INTENT)
+                            if (confirm != null) runCatching {
+                                context.startActivity(confirm.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                            }
+                        } else {
+                            if (status != android.content.pm.PackageInstaller.STATUS_SUCCESS) {
+                                Toast.makeText(context, "Обновление не установлено", Toast.LENGTH_LONG).show()
+                            }
+                            runCatching { context.unregisterReceiver(this) }
+                        }
+                    }
+                }
+                ContextCompat.registerReceiver(app, receiver, android.content.IntentFilter(action), ContextCompat.RECEIVER_NOT_EXPORTED)
+                val flags = android.app.PendingIntent.FLAG_UPDATE_CURRENT or
+                    (if (android.os.Build.VERSION.SDK_INT >= 31) android.app.PendingIntent.FLAG_MUTABLE else 0)
+                val result = android.app.PendingIntent.getBroadcast(
+                    app, id, android.content.Intent(action).setPackage(app.packageName), flags)
+                session.commit(result.intentSender)
+                committed = true
+            }
+        } finally {
+            if (!committed) runCatching { installer.abandonSession(id) }
+            connection.disconnect()
+        }
     }
 
 ''' + "    private fun compromised(): Boolean")
