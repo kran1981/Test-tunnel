@@ -383,4 +383,317 @@ vless_tls(pickers, 'else if (hideDetails) "" else first.mode.shortDescription(),
 vless_tls(pickers, "Text(subtitle, color = TextSecondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)\n                }\n                Icon(Icons.Filled.KeyboardArrowDown",
                    "if (subtitle.isNotEmpty()) Text(subtitle, color = TextSecondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)\n                }\n                Icon(Icons.Filled.KeyboardArrowDown")
 print("OK: hide details")
+# звонки (UDP): SSH через UDPGW сервера, VLESS своими средствами
+(CORE / "core/Udp.kt").write_text(r'''package com.payloadtunnel.core
+
+import java.io.DataInputStream
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+
+/** One UDP destination carried through the tunnel. */
+interface UdpFlow {
+    fun send(data: ByteArray)
+    fun close()
+}
+
+private fun ipv4(host: String): ByteArray? {
+    val p = host.split('.')
+    if (p.size != 4) return null
+    val n = p.map { it.toIntOrNull() ?: return null }
+    if (n.any { it !in 0..255 }) return null
+    return ByteArray(4) { n[it].toByte() }
+}
+
+/** Client of badvpn-udpgw, reached through a TCP channel to the server's own loopback. */
+class UdpGw(
+    private val open: (Int) -> StreamChannel,
+    private val resolve: (String) -> ByteArray?,
+    private val ports: List<Int> = listOf(7300, 7200, 7100).shuffled(),
+    private val keepAliveMs: Long = 10_000,
+    private val idleCloseMs: Long = 120_000,
+) {
+    private inner class Flow(val id: Int, val host: String, val port: Int, val onData: (ByteArray) -> Unit) : UdpFlow {
+        @Volatile var address: ByteArray? = ipv4(host)
+        var fresh = true
+        @Volatile var used = System.currentTimeMillis()
+        override fun send(data: ByteArray) = enqueue(this, data)
+        override fun close() { synchronized(lock) { if (flows[id] === this) flows.remove(id) } }
+    }
+
+    private class Link(val channel: StreamChannel) {
+        @Volatile var dead = false
+        fun close() { dead = true; runCatching { channel.close() } }
+    }
+
+    private val lock = Any()
+    private val flows = HashMap<Int, Flow>()
+    private val queue = LinkedBlockingQueue<ByteArray>(512)
+    private var nextId = 0
+    private var writer: Thread? = null
+    @Volatile private var link: Link? = null
+    @Volatile private var closed = false
+    @Volatile private var retryAfter = 0L
+    @Volatile private var lastUsed = 0L
+
+    fun flow(host: String, port: Int, onData: (ByteArray) -> Unit): UdpFlow? {
+        val flow = synchronized(lock) {
+            if (closed || host.contains(':')) return null
+            if (flows.size >= MAX_FLOWS) flows.values.minByOrNull { it.used }?.let { flows.remove(it.id) }
+            do { nextId = nextId % 60_000 + 1 } while (flows.containsKey(nextId))
+            Flow(nextId, host, port, onData).also { flows[nextId] = it }
+        }
+        if (flow.address == null) thread(isDaemon = true, name = "udp-resolve") {
+            flow.address = resolve(host)
+        }
+        return flow
+    }
+
+    private fun enqueue(f: Flow, data: ByteArray) {
+        val addr = f.address ?: return // still resolving: UDP may lose packets
+        if (closed || data.size > 60_000) return
+        val now = System.currentTimeMillis()
+        f.used = now
+        lastUsed = now
+        synchronized(lock) {
+            val len = 9 + data.size
+            val out = ByteArray(2 + len)
+            out[0] = len.toByte(); out[1] = (len shr 8).toByte()
+            out[2] = if (f.fresh) REBIND else 0
+            out[3] = f.id.toByte(); out[4] = (f.id shr 8).toByte()
+            addr.copyInto(out, 5)
+            out[9] = (f.port shr 8).toByte(); out[10] = f.port.toByte()
+            data.copyInto(out, 11)
+            if (queue.offer(out)) f.fresh = false
+            if (writer == null && now >= retryAfter) writer = thread(isDaemon = true, name = "udpgw") { run() }
+        }
+    }
+
+    private fun connect(): Link? {
+        for (p in ports) {
+            if (closed) return null
+            val ch = runCatching { open(p) }.getOrNull() ?: continue
+            AppLog.ok("UDP (calls) works through UDPGW port $p")
+            return Link(ch)
+        }
+        AppLog.w("Server has no UDPGW: UDP (calls) is not available")
+        return null
+    }
+
+    private fun run() {
+        var current: Link? = null
+        try {
+            val l = connect()
+            if (l == null) {
+                retryAfter = System.currentTimeMillis() + 15_000
+                queue.clear()
+                return
+            }
+            current = l
+            link = l
+            thread(isDaemon = true, name = "udpgw-read") { read(l) }
+            val out = l.channel.output
+            while (!closed && !l.dead) {
+                val packet = queue.poll(keepAliveMs, TimeUnit.MILLISECONDS)
+                if (packet == null && System.currentTimeMillis() - lastUsed > idleCloseMs) break
+                out.write(packet ?: KEEPALIVE)
+                out.flush()
+                if (packet != null) TunnelStatus.bytesUp.addAndGet(packet.size.toLong())
+            }
+        } catch (_: Exception) {
+        } finally {
+            current?.close()
+            synchronized(lock) { writer = null; link = null }
+        }
+    }
+
+    private fun read(l: Link) {
+        try {
+            val input = DataInputStream(l.channel.input)
+            while (!l.dead && !closed) {
+                val len = input.readUnsignedByte() or (input.readUnsignedByte() shl 8)
+                val p = ByteArray(len).also { input.readFully(it) }
+                if (len < 3) continue
+                val flags = p[0].toInt()
+                if (flags and 1 != 0) continue // keepalive
+                val start = 3 + if (flags and 8 != 0) 18 else 6
+                if (len < start) continue
+                val id = (p[1].toInt() and 0xff) or ((p[2].toInt() and 0xff) shl 8)
+                val f = synchronized(lock) { flows[id] } ?: continue
+                f.used = System.currentTimeMillis()
+                lastUsed = f.used
+                TunnelStatus.bytesDown.addAndGet(len.toLong())
+                f.onData(p.copyOfRange(start, len))
+            }
+        } catch (_: Exception) {
+        } finally {
+            l.close()
+        }
+    }
+
+    fun close() {
+        closed = true
+        link?.close()
+        synchronized(lock) { flows.clear(); writer?.interrupt() }
+        queue.clear()
+    }
+
+    private companion object {
+        const val MAX_FLOWS = 200
+        const val REBIND: Byte = 2
+        val KEEPALIVE = byteArrayOf(3, 0, 1, 0, 0)
+    }
+}
+
+/** UDP over VLESS: a connection of its own per destination, packets prefixed with their length. */
+class VlessUdpFlow(
+    private val connect: () -> StreamChannel,
+    private val onData: (ByteArray) -> Unit,
+) : UdpFlow {
+    private val queue = LinkedBlockingQueue<ByteArray>(256)
+    @Volatile private var closed = false
+    @Volatile private var channel: StreamChannel? = null
+    private val writer = thread(isDaemon = true, name = "vless-udp") { run() }
+
+    override fun send(data: ByteArray) {
+        if (!closed && data.size <= 65_535) queue.offer(data)
+    }
+
+    private fun run() {
+        try {
+            val ch = connect()
+            channel = ch
+            if (closed) return
+            thread(isDaemon = true, name = "vless-udp-read") { read(ch) }
+            while (!closed) {
+                val d = queue.take()
+                ch.output.write(byteArrayOf((d.size shr 8).toByte(), d.size.toByte()) + d)
+                ch.output.flush()
+                TunnelStatus.bytesUp.addAndGet(d.size.toLong())
+            }
+        } catch (_: Exception) {
+        } finally {
+            closed = true
+            runCatching { channel?.close() }
+        }
+    }
+
+    private fun read(ch: StreamChannel) {
+        try {
+            val input = DataInputStream(ch.input)
+            while (!closed) {
+                val d = ByteArray(input.readUnsignedShort()).also { input.readFully(it) }
+                TunnelStatus.bytesDown.addAndGet(d.size.toLong())
+                onData(d)
+            }
+        } catch (_: Exception) {
+        } finally {
+            close()
+        }
+    }
+
+    override fun close() {
+        closed = true
+        writer.interrupt()
+        runCatching { channel?.close() }
+    }
+}
+
+/** First IPv4 address of [name], asked over DNS-over-TCP through the tunnel. */
+fun resolveThroughTunnel(up: Upstream, name: String): ByteArray? {
+    var ch: StreamChannel? = null
+    return try {
+        val q = java.io.ByteArrayOutputStream()
+        q.write(byteArrayOf(0x4b, 0x1d, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        for (label in name.trimEnd('.').split('.')) {
+            val b = label.toByteArray(Charsets.US_ASCII)
+            q.write(b.size); q.write(b)
+        }
+        q.write(byteArrayOf(0, 0, 1, 0, 1))
+        val query = q.toByteArray()
+        ch = up.open("1.1.1.1", 53, 10_000)
+        ch.output.write(byteArrayOf((query.size shr 8).toByte(), query.size.toByte()) + query)
+        ch.output.flush()
+        val din = DataInputStream(ch.input)
+        val a = ByteArray(din.readUnsignedShort()).also { din.readFully(it) }
+        firstA(a, query.size)
+    } catch (_: Exception) {
+        null
+    } finally {
+        runCatching { ch?.close() }
+    }
+}
+
+private fun firstA(a: ByteArray, answersAt: Int): ByteArray? {
+    fun u16(i: Int) = ((a[i].toInt() and 0xff) shl 8) or (a[i + 1].toInt() and 0xff)
+    var i = answersAt
+    repeat(u16(6)) {
+        while (true) {
+            val n = a[i].toInt() and 0xff
+            if (n >= 0xc0) { i += 2; break }
+            i += 1 + n
+            if (n == 0) break
+        }
+        val type = u16(i)
+        val size = u16(i + 8)
+        i += 10
+        if (type == 1 && size == 4) return a.copyOfRange(i, i + 4)
+        i += size
+    }
+    return null
+}
+''', encoding="utf-8")
+
+after(CORE / "core/Upstream.kt", "fun open(host: String, port: Int, timeoutMs: Int = 15_000): StreamChannel", "\n    fun openUdp(host: String, port: Int, onData: (ByteArray) -> Unit): UdpFlow? = null")
+
+after(SSHK, "override fun open(host: String, port: Int, timeoutMs: Int): StreamChannel = openDirect(host, port, timeoutMs)", """
+
+    private val udpgw = UdpGw({ openDirect("127.0.0.1", it, 8_000) }, { resolveThroughTunnel(this, it) })
+
+    override fun openUdp(host: String, port: Int, onData: (ByteArray) -> Unit): UdpFlow? = udpgw.flow(host, port, onData)""")
+after(SSHK, "override fun close() {", "\n        udpgw.close()")
+
+VLESS = CORE / "core/VlessUpstream.kt"
+after(VLESS, "override val description: String get() = \"VLESS ${profile.sshHost}:${profile.sshPort}\"", """
+
+    override fun openUdp(host: String, port: Int, onData: (ByteArray) -> Unit): UdpFlow? {
+        if (closed) return null
+        return VlessUdpFlow({
+            val ws = connectWebSocket(15_000)
+            ws.output.write(requestHeader(host, port, 2))
+            VlessChannel(ws)
+        }, onData)
+    }""")
+edit(VLESS, r"private fun requestHeader\(host: String, port: Int\): ByteArray", "private fun requestHeader(host: String, port: Int, command: Int = 1): ByteArray")
+edit(VLESS, r"out\.write\(1\)\n        out\.write\(port shr 8\)", "out.write(command)\n        out.write(port shr 8)")
+
+SOCKS = CORE / "core/Socks5Server.kt"
+after(SOCKS, "private fun udpLoop(udp: DatagramSocket) {", "\n        val flows = LinkedHashMap<String, UdpFlow>(16, 0.75f, true)")
+edit(SOCKS, r"if \(port != 53\) \{\n                if \(udpDropWarned.*?continue\n            \}", """if (port != 53) {
+                // 443 (QUIC) stays dropped: apps then use TCP, which is faster through a tunnel
+                if (port == 443 || isLocalTunAddress(host)) continue
+                val key = "$host:$port"
+                var flow = flows[key]
+                if (flow == null) {
+                    val head = data.copyOfRange(0, headerLen)
+                    flow = ssh.openUdp(host, port) { answer ->
+                        val out = head + answer
+                        runCatching { udp.send(DatagramPacket(out, out.size, sender)) }
+                    } ?: continue
+                    if (flows.size >= 64) flows.remove(flows.keys.first())?.close()
+                    flows[key] = flow
+                }
+                flow.send(data.copyOfRange(headerLen, data.size))
+                continue
+            }""")
+edit(SOCKS, r"\n            \} catch \(_: Exception\) \{\n            \}\n        \}\n    \}\n\n    private fun dnsOverTcp", """
+            } catch (_: Exception) {
+            }
+        }
+        flows.values.forEach { it.close() }
+    }
+
+    private fun dnsOverTcp""")
+print("OK: UDP calls")
+
 print("OK:", name)
