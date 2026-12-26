@@ -583,7 +583,7 @@ class H(BaseHTTPRequestHandler):
             if not c:
                 return
             rows = q("SELECT * FROM servers WHERE id=?", c["server"])
-            configs = [{"id": f's{s["id"]}', "name": s["name"], "mode": ("SSH_TLS_PAYLOAD" if s["payload"] else "SSH_TLS") if s["sni"] else ("SSH_PROXY_PAYLOAD" if s["proxy"] else "SSH_PAYLOAD"),
+            configs = [{"id": f's{s["id"]}', "name": " · ".join(x for x in (s["name"], c["name"]) if x), "mode": ("SSH_TLS_PAYLOAD" if s["payload"] else "SSH_TLS") if s["sni"] else ("SSH_PROXY_PAYLOAD" if s["proxy"] else "SSH_PAYLOAD"),
                         "sni": s["sni"] or "",
                         "sshHost": s["host"], "sshPort": s["port"], "username": c["login"], "password": c["password"], "paidUntil": c["paid"] or "",
                         "proxy": s["proxy"], "payload": s["payload"], "hostKey": s["hostkey"] or ""} for s in rows]
