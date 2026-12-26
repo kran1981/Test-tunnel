@@ -117,10 +117,11 @@ def page():
         else:
             head += "<p>Сначала добавь сервер.</p>"
         out.append(head + button("forget", "Убрать", hid("device", p["device"]), True) + "</details>")
+    names = {s["id"]: s["name"] for s in servers}
     out.append("<h2>Клиенты</h2>")
     for c in q("SELECT * FROM clients ORDER BY name"):
         d = hid("device", c["device"])
-        out.append(f'<details><summary>{e(c["name"])} (ID {e(c["device"][:8])}){e(status(c))}</summary>'
+        out.append(f'<details><summary>{e(c["name"])} (ID {e(c["device"][:8])}) · <b>{e(names.get(c["server"], "сервер удалён"))}</b>{e(status(c))}</summary>'
                    + '<form method="post" action="/admin/client">' + d + inp("name", "Имя клиента", c["name"]) + options(c["server"])
                    + inp("login", "Логин", c["login"]) + inp("password", "Пароль (для VLESS: UUID)", c["password"]) + paid_input(c["paid"] or "") + "<button>Сохранить</button></form>"
                    + button("extend", "Оплатил: +90 дней", d, True)
