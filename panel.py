@@ -117,16 +117,29 @@ def page():
         else:
             head += "<p>Сначала добавь сервер.</p>"
         out.append(head + button("forget", "Убрать", hid("device", p["device"]), True) + "</details>")
-    names = {s["id"]: s["name"] for s in servers}
+    by_id = {s["id"]: s for s in servers}
     out.append("<h2>Клиенты</h2>")
+    out.append('<input id="find" type="search" placeholder="Поиск: ID, имя, логин, сервер" autocomplete="off" autocapitalize="off">')
+    out.append(button("online", "Кто в сети"))
+    if ONLINE["at"]:
+        total = sum(len(u) for u in ONLINE["users"].values())
+        out.append(f'<p>Проверено в {ONLINE["at"]:%H:%M:%S}: пользователей SSH в сети {total}</p>'
+                   + "".join(f"<p>❌ {e(x)}</p>" for x in ONLINE["errors"]))
     for c in q("SELECT * FROM clients ORDER BY name"):
         d = hid("device", c["device"])
-        out.append(f'<details><summary>{e(c["name"])} (ID {e(c["device"][:8])}) · <b>{e(names.get(c["server"], "сервер удалён"))}</b>{e(status(c))}</summary>'
+        srv = by_id.get(c["server"])
+        server_name = srv["name"] if srv else "сервер удалён"
+        online = bool(srv) and c["login"] in ONLINE["users"].get(srv["mgmt"], ())
+        mark = "🟢 " if online else ""
+        search = " ".join([c["device"], c["name"] or "", c["login"] or "", server_name, "в сети" if online else ""]).lower()
+        out.append(f'<details data-s="{e(search)}"><summary>{mark}{e(c["name"])} (ID {e(c["device"][:8])}) · <b>{e(server_name)}</b>{e(status(c))}</summary>'
                    + '<form method="post" action="/admin/client">' + d + inp("name", "Имя клиента", c["name"]) + options(c["server"])
                    + inp("login", "Логин", c["login"]) + inp("password", "Пароль (для VLESS: UUID)", c["password"]) + paid_input(c["paid"] or "") + "<button>Сохранить</button></form>"
                    + button("extend", "Оплатил: +90 дней", d, True)
                    + button("block", "Разблокировать" if c["blocked"] else "Заблокировать", d)
                    + button("delete", "Удалить клиента", d, True) + "</details>")
+    out.append("<script>document.getElementById('find').oninput=function(){var t=this.value.trim().toLowerCase();"
+               "document.querySelectorAll('details[data-s]').forEach(function(x){x.style.display=x.dataset.s.indexOf(t)<0?'none':''})}</script>")
     out.append("<h2>Серверы</h2>")
     for s in servers:
         out.append(f'<details><summary>{e(s["name"])}</summary>{server_form(s)}{button("ping", "Проверить связь с VPS", hid("id", s["id"])) if s["mgmt"] else ""}{button("delserver", "Удалить сервер", hid("id", s["id"]), True)}</details>')
@@ -161,7 +174,7 @@ def panel_ip():
         sock.connect(("1.1.1.1", 53))  # пакеты не отправляются, нужен только свой адрес
         return sock.getsockname()[0]
 
-def vps(server, *args, stdin=""):
+def vps(server, *args, stdin="", timeout=90):
     """Выполняет команду на VPS. Возвращает (получилось, сообщение)."""
     m = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9.-]*)(?::([0-9]{1,5}))?", server["mgmt"] or "")
     if not m:
@@ -172,7 +185,7 @@ def vps(server, *args, stdin=""):
            "root@" + host, " ".join(args)]
     try:
         ensure_key()
-        r = subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=90)
+        r = subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError) as err:
         return False, f"нет связи с VPS ({type(err).__name__})"
     for line in reversed(r.stdout.splitlines()):
@@ -204,6 +217,32 @@ def sync(server, login):
         if not ok:
             return say(ok, text)
     say(*vps(server, "unlock", login))
+
+ONLINE = {"at": None, "users": {}, "errors": []}  # результат последней проверки «Кто в сети»
+
+def check_online():
+    """Спрашивает все подключённые VPS, какие пользователи сейчас в сети (одновременно)."""
+    servers = {}
+    for s in q("SELECT * FROM servers ORDER BY id"):
+        if s["mgmt"]:
+            servers.setdefault(s["mgmt"], s)
+    answers = {}
+    def ask(mgmt, server):
+        answers[mgmt] = vps(server, "online", timeout=25)
+    threads = [threading.Thread(target=ask, args=item) for item in servers.items()]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    users, errors = {}, []
+    for mgmt, (ok, text) in answers.items():
+        if ok and text.startswith("online"):
+            users[mgmt] = set(text.split()[1:])
+        else:
+            errors.append(f"{mgmt}: " + ("обнови скрипт на VPS" if "плохой логин" in text else text))
+    ONLINE.update(at=datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3))), users=users, errors=errors)
+    if not servers:
+        FLASH.append("Нет ни одного VPS с заполненным полем «Управление пользователями».")
 
 def new_password():
     return "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(10))
@@ -254,6 +293,8 @@ def admin_action(action, f):
         q("UPDATE clients SET blocked=1-blocked WHERE device=?", device)
         for c in q("SELECT * FROM clients WHERE device=?", device):
             sync(server_by_id(c["server"]), c["login"])
+    elif action == "online":
+        check_online()
     elif action == "ping":
         server = server_by_id(int(f["id"]))
         if server:

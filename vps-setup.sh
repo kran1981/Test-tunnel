@@ -11,7 +11,7 @@ ip="$1"; type="$2"; key="$3"
 
 cat > /usr/local/sbin/panel-vpn <<'HELPER'
 #!/bin/bash
-# Единственное, что разрешено ключу панели: ping, add, expire, lock, unlock.
+# Единственное, что разрешено ключу панели: ping, online, add, expire, lock, unlock.
 set -u
 set -f
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C HOME=/root
@@ -19,6 +19,10 @@ fail() { echo "PANEL_ERR $*"; exit 1; }
 ok() { echo "PANEL_OK $*"; exit 0; }
 read -r op user a1 a2 <<<"${SSH_ORIGINAL_COMMAND:-}"
 [ "${op:-}" = ping ] && ok "связь есть"
+if [ "${op:-}" = online ]; then   # у кого сейчас открыт SSH-сеанс
+    list=$(ps -eo uid=,user:64=,comm= | awk '$1 >= 1000 && $1 < 65000 && $3 ~ /^(sshd|dropbear)/ {print $2}' | sort -u | tr '\n' ' ')
+    ok "online $list"
+fi
 [[ ${user:-} =~ ^[A-Za-z][A-Za-z0-9_-]{2,31}$ ]] || fail "плохой логин: латинские буквы и цифры, от 3 знаков"
 
 vpnuser() {   # не даём трогать системные и админские учётки
