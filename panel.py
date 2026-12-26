@@ -119,10 +119,10 @@ def page():
         out.append(head + button("forget", "Убрать", hid("device", p["device"]), True) + "</details>")
     by_id = {s["id"]: s for s in servers}
     out.append("<h2>Клиенты</h2>")
-    in_app = app_online()
-    out.append(f"<p>🟢 Сейчас подключено через приложение: <b>{len(in_app)}</b></p>")
+    in_net = app_online() | ssh_online()
+    out.append(f"<p>🟢 Сейчас в сети: <b>{len(in_net)}</b></p>")
     for c in q("SELECT * FROM clients ORDER BY name"):
-        if c["device"] in in_app:
+        if c["device"] in in_net:
             srv = by_id.get(c["server"])
             out.append(f'<p>🟢 {e(c["name"])} (ID {e(c["device"][:8])}) · <b>{e(srv["name"] if srv else "сервер удалён")}</b></p>')
     out.append(button("online", "Обновить и показать нагрузку"))
@@ -134,10 +134,10 @@ def page():
             here = [s for s in servers if s["mgmt"] == mgmt]
             assigned = sum(1 for c in q("SELECT server FROM clients") if c["server"] in {s["id"] for s in here})
             from_app = sum(1 for c in q("SELECT device, server FROM clients")
-                           if c["device"] in in_app and c["server"] in {s["id"] for s in here})
+                           if c["device"] in in_net and c["server"] in {s["id"] for s in here})
             warn = "⚠️ " if cpu >= 80 or mem >= 90 else ""
             out.append(f'<p>{warn}<b>{e(", ".join(s["name"] for s in here) or mgmt)}</b><br>'
-                       f'SSH на VPS: {len(ONLINE["users"].get(mgmt, ()))} · через приложение: {from_app} · клиентов в панели: {assigned}<br>'
+                       f'SSH на VPS: {len(ONLINE["users"].get(mgmt, ()))} · клиентов панели в сети: {from_app} из {assigned}<br>'
                        f'Процессор {cpu}% · память {mem}%<br>'
                        f'Трафик: приём {rx / 1000:.1f} · отдача {tx / 1000:.1f} Мбит/с</p>')
     out.append('<input id="find" type="search" placeholder="Поиск: ID, имя, логин, сервер" autocomplete="off" autocapitalize="off">')
@@ -145,7 +145,7 @@ def page():
         d = hid("device", c["device"])
         srv = by_id.get(c["server"])
         server_name = srv["name"] if srv else "сервер удалён"
-        online = c["device"] in in_app or (bool(srv) and c["login"] in ONLINE["users"].get(srv["mgmt"], ()))
+        online = c["device"] in in_net
         mark = "🟢 " if online else ""
         search = " ".join([c["device"], c["name"] or "", c["login"] or "", server_name, "в сети" if online else ""]).lower()
         out.append(f'<details data-s="{e(search)}"><summary>{mark}{e(c["name"])} (ID {e(c["device"][:8])}) · <b>{e(server_name)}</b>{e(status(c))}</summary>'
@@ -328,6 +328,22 @@ def app_online():
     known = {c["device"] for c in q("SELECT * FROM clients") if not c["blocked"] and not expired(c)}
     return {device for device, at in list(SEEN.items()) if at >= limit and device in known}
 
+def ssh_online():
+    """ID клиентов, чей логин сейчас открыт на их VPS (по проверке не старше 3 минут)."""
+    if not ONLINE["at"] or time.time() - ONLINE["at"].timestamp() > 180:
+        return set()
+    return {c["device"] for c in q("SELECT c.device, c.login, s.mgmt FROM clients c JOIN servers s ON s.id=c.server WHERE COALESCE(s.wspath,'')=''")
+            if c["login"] and c["login"] in ONLINE["users"].get(c["mgmt"], ())}
+
+def watch_online():
+    """Раз в минуту сама проверяет, кто в сети."""
+    while True:
+        try:
+            check_online()
+        except Exception as err:
+            print("watch_online:", err, flush=True)
+        time.sleep(60)
+
 def check_online():
     """Спрашивает все подключённые VPS, какие пользователи сейчас в сети (одновременно)."""
     servers = {}
@@ -351,8 +367,6 @@ def check_online():
         else:
             errors.append(f"{mgmt}: " + ("обнови скрипт на VPS" if "плохой логин" in text else text))
     ONLINE.update(at=datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3))), users=users, stats=stats, errors=errors)
-    if not servers:
-        FLASH.append("Нет ни одного VPS с заполненным полем «Управление пользователями».")
 
 def new_password():
     return "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(10))
@@ -445,6 +459,8 @@ def admin_action(action, f):
             sync(server_by_id(c["server"]), c["login"])
     elif action == "online":
         check_online()
+        if not any(s["mgmt"] for s in q("SELECT mgmt FROM servers")):
+            FLASH.append("Нет ни одного VPS с заполненным полем «Управление пользователями».")
     elif action == "ping":
         server = server_by_id(int(f["id"]))
         if server:
@@ -648,6 +664,7 @@ def serve():
     server.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server.context.load_cert_chain(os.environ.get("CERT", live + "/fullchain.pem"), os.environ.get("KEY", live + "/privkey.pem"))
     threading.Thread(target=hourly, daemon=True).start()
+    threading.Thread(target=watch_online, daemon=True).start()
     server.serve_forever()
 
 def install():
