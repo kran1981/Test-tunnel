@@ -364,4 +364,8 @@ strings = "app/src/main/res/values/strings.xml"
 vless_tls(strings, ">VPN status<", ">Состояние VPN<")
 vless_tls(strings, ">Disconnect<", ">Отключить<")
 print("OK: russian")
+# исправление редкого сбоя при остановке раздачи (соединение закрылось, пока перебирали список)
+vless_tls("app/src/main/java/com/payloadtunnel/core/Socks5Server.kt",
+          "clients.toList().forEach", "java.util.ArrayList(clients).forEach")
+print("OK: share stop")
 print("OK:", name)
