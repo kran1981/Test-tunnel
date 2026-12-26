@@ -120,24 +120,28 @@ def page():
     by_id = {s["id"]: s for s in servers}
     out.append("<h2>Клиенты</h2>")
     out.append('<input id="find" type="search" placeholder="Поиск: ID, имя, логин, сервер" autocomplete="off" autocapitalize="off">')
-    out.append(button("online", "Кто в сети и нагрузка"))
+    in_app = app_online()
+    out.append(f"<p>🟢 Сейчас подключено через приложение: <b>{len(in_app)}</b></p>")
+    out.append(button("online", "Обновить и показать нагрузку"))
     if ONLINE["at"]:
         total = sum(len(u) for u in ONLINE["users"].values())
-        out.append(f'<p>Проверено в {ONLINE["at"]:%H:%M:%S}: пользователей SSH в сети {total}</p>'
+        out.append(f'<p>Проверено в {ONLINE["at"]:%H:%M:%S}: пользователей SSH на VPS {total}</p>'
                    + "".join(f"<p>❌ {e(x)}</p>" for x in ONLINE["errors"]))
         for mgmt, (cpu, mem, rx, tx) in sorted(ONLINE["stats"].items()):
             here = [s for s in servers if s["mgmt"] == mgmt]
             assigned = sum(1 for c in q("SELECT server FROM clients") if c["server"] in {s["id"] for s in here})
+            from_app = sum(1 for c in q("SELECT device, server FROM clients")
+                           if c["device"] in in_app and c["server"] in {s["id"] for s in here})
             warn = "⚠️ " if cpu >= 80 or mem >= 90 else ""
             out.append(f'<p>{warn}<b>{e(", ".join(s["name"] for s in here) or mgmt)}</b><br>'
-                       f'В сети: {len(ONLINE["users"].get(mgmt, ()))} · клиентов в панели: {assigned}<br>'
+                       f'SSH на VPS: {len(ONLINE["users"].get(mgmt, ()))} · через приложение: {from_app} · клиентов в панели: {assigned}<br>'
                        f'Процессор {cpu}% · память {mem}%<br>'
                        f'Трафик: приём {rx / 1000:.1f} · отдача {tx / 1000:.1f} Мбит/с</p>')
     for c in q("SELECT * FROM clients ORDER BY name"):
         d = hid("device", c["device"])
         srv = by_id.get(c["server"])
         server_name = srv["name"] if srv else "сервер удалён"
-        online = bool(srv) and c["login"] in ONLINE["users"].get(srv["mgmt"], ())
+        online = c["device"] in in_app or (bool(srv) and c["login"] in ONLINE["users"].get(srv["mgmt"], ()))
         mark = "🟢 " if online else ""
         search = " ".join([c["device"], c["name"] or "", c["login"] or "", server_name, "в сети" if online else ""]).lower()
         out.append(f'<details data-s="{e(search)}"><summary>{mark}{e(c["name"])} (ID {e(c["device"][:8])}) · <b>{e(server_name)}</b>{e(status(c))}</summary>'
@@ -227,6 +231,13 @@ def sync(server, login):
     say(*vps(server, "unlock", login))
 
 ONLINE = {"at": None, "users": {}, "stats": {}, "errors": []}  # результат последней проверки «Кто в сети»
+
+SEEN = {}  # ID -> когда приложение последний раз сообщило «подключён»
+
+def app_online():
+    """ID клиентов, чьё приложение отметилось за последние 90 секунд (любой тип, и VLESS)."""
+    limit = time.time() - 90
+    return {device for device, at in list(SEEN.items()) if at >= limit}
 
 def check_online():
     """Спрашивает все подключённые VPS, какие пользователи сейчас в сети (одновременно)."""
@@ -460,6 +471,15 @@ class H(BaseHTTPRequestHandler):
         if self.path in ("/api/v1/register", "/api/v1/session/heartbeat"):
             c = self.client()
             if c:
+                if self.path == "/api/v1/session/heartbeat":
+                    try:
+                        connected = json.loads(data or b"{}").get("connected") is True
+                    except (ValueError, AttributeError):
+                        connected = False
+                    if connected:
+                        SEEN[c["device"]] = time.time()
+                    else:
+                        SEEN.pop(c["device"], None)
                 self.js({"ok": True, "label": c["name"], "timeRemaining": FOREVER, "expired": False, "banned": False})
             return
         if self.path.startswith("/admin/") and self.admin_ok():
