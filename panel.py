@@ -120,11 +120,19 @@ def page():
     by_id = {s["id"]: s for s in servers}
     out.append("<h2>Клиенты</h2>")
     out.append('<input id="find" type="search" placeholder="Поиск: ID, имя, логин, сервер" autocomplete="off" autocapitalize="off">')
-    out.append(button("online", "Кто в сети"))
+    out.append(button("online", "Кто в сети и нагрузка"))
     if ONLINE["at"]:
         total = sum(len(u) for u in ONLINE["users"].values())
         out.append(f'<p>Проверено в {ONLINE["at"]:%H:%M:%S}: пользователей SSH в сети {total}</p>'
                    + "".join(f"<p>❌ {e(x)}</p>" for x in ONLINE["errors"]))
+        for mgmt, (cpu, mem, rx, tx) in sorted(ONLINE["stats"].items()):
+            here = [s for s in servers if s["mgmt"] == mgmt]
+            assigned = sum(1 for c in q("SELECT server FROM clients") if c["server"] in {s["id"] for s in here})
+            warn = "⚠️ " if cpu >= 80 or mem >= 90 else ""
+            out.append(f'<p>{warn}<b>{e(", ".join(s["name"] for s in here) or mgmt)}</b><br>'
+                       f'В сети: {len(ONLINE["users"].get(mgmt, ()))} · клиентов в панели: {assigned}<br>'
+                       f'Процессор {cpu}% · память {mem}%<br>'
+                       f'Трафик: приём {rx / 1000:.1f} · отдача {tx / 1000:.1f} Мбит/с</p>')
     for c in q("SELECT * FROM clients ORDER BY name"):
         d = hid("device", c["device"])
         srv = by_id.get(c["server"])
@@ -218,7 +226,7 @@ def sync(server, login):
             return say(ok, text)
     say(*vps(server, "unlock", login))
 
-ONLINE = {"at": None, "users": {}, "errors": []}  # результат последней проверки «Кто в сети»
+ONLINE = {"at": None, "users": {}, "stats": {}, "errors": []}  # результат последней проверки «Кто в сети»
 
 def check_online():
     """Спрашивает все подключённые VPS, какие пользователи сейчас в сети (одновременно)."""
@@ -228,19 +236,21 @@ def check_online():
             servers.setdefault(s["mgmt"], s)
     answers = {}
     def ask(mgmt, server):
-        answers[mgmt] = vps(server, "online", timeout=25)
+        answers[mgmt] = vps(server, "stats", timeout=25)
     threads = [threading.Thread(target=ask, args=item) for item in servers.items()]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-    users, errors = {}, []
+    users, stats, errors = {}, {}, []
     for mgmt, (ok, text) in answers.items():
-        if ok and text.startswith("online"):
-            users[mgmt] = set(text.split()[1:])
+        part = text.split()
+        if ok and part[:1] == ["stats"] and len(part) >= 5 and all(x.lstrip("-").isdigit() for x in part[1:5]):
+            stats[mgmt] = [int(x) for x in part[1:5]]
+            users[mgmt] = set(part[5:])
         else:
             errors.append(f"{mgmt}: " + ("обнови скрипт на VPS" if "плохой логин" in text else text))
-    ONLINE.update(at=datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3))), users=users, errors=errors)
+    ONLINE.update(at=datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3))), users=users, stats=stats, errors=errors)
     if not servers:
         FLASH.append("Нет ни одного VPS с заполненным полем «Управление пользователями».")
 

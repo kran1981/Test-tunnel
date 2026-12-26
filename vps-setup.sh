@@ -11,7 +11,7 @@ ip="$1"; type="$2"; key="$3"
 
 cat > /usr/local/sbin/panel-vpn <<'HELPER'
 #!/bin/bash
-# Единственное, что разрешено ключу панели: ping, online, add, expire, lock, unlock.
+# Единственное, что разрешено ключу панели: ping, stats, add, expire, lock, unlock.
 set -u
 set -f
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C HOME=/root
@@ -19,9 +19,16 @@ fail() { echo "PANEL_ERR $*"; exit 1; }
 ok() { echo "PANEL_OK $*"; exit 0; }
 read -r op user a1 a2 <<<"${SSH_ORIGINAL_COMMAND:-}"
 [ "${op:-}" = ping ] && ok "связь есть"
-if [ "${op:-}" = online ]; then   # у кого сейчас открыт SSH-сеанс
+if [ "${op:-}" = online ] || [ "${op:-}" = stats ]; then   # у кого сейчас открыт SSH-сеанс
     list=$(ps -eo uid=,user:64=,comm= | awk '$1 >= 1000 && $1 < 65000 && $3 ~ /^(sshd|dropbear)/ {print $2}' | sort -u | tr '\n' ' ')
-    ok "online $list"
+    [ "$op" = online ] && ok "online $list"
+    # нагрузка: процессор и память в процентах, сеть в Кбит/с за 2 секунды
+    iface=$(awk '$2 == "00000000" {print $1; exit}' /proc/net/route)
+    bytes() { awk -v i="$iface:" '{sub(/:/, ": ")} $1 == i {printf "%.0f %.0f", $2, $10}' /proc/net/dev; }
+    read -r rx1 tx1 <<<"$(bytes)"; sleep 2; read -r rx2 tx2 <<<"$(bytes)"
+    cpu=$(awk -v n="$(nproc)" '{printf "%.0f", $1 * 100 / n}' /proc/loadavg)
+    mem=$(awk '/^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2} END {printf "%.0f", (t - a) * 100 / t}' /proc/meminfo)
+    ok "stats $cpu $mem $(( (${rx2:-0} - ${rx1:-0}) * 8 / 2000 )) $(( (${tx2:-0} - ${tx1:-0}) * 8 / 2000 )) $list"
 fi
 [[ ${user:-} =~ ^[A-Za-z][A-Za-z0-9_-]{2,31}$ ]] || fail "плохой логин: латинские буквы и цифры, от 3 знаков"
 
