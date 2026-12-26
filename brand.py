@@ -696,4 +696,53 @@ edit(SOCKS, r"\n            \} catch \(_: Exception\) \{\n            \}\n      
     private fun dnsOverTcp""")
 print("OK: UDP calls")
 
+# сообщение о новой версии: номер объявляется в version.txt в корне репозитория
+vless_tls(ui + "MainActivity.kt",
+          "if (compromised()) killApp()\n",
+          "if (compromised()) killApp()\n        checkUpdate()\n")
+vless_tls(ui + "MainActivity.kt",
+          "    private fun compromised(): Boolean",
+          r'''    private var updateCheckedAt = 0L
+    private var updateDialog: android.app.AlertDialog? = null
+
+    private fun checkUpdate() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (updateCheckedAt != 0L && now - updateCheckedAt < 30 * 60_000L) return
+        updateCheckedAt = now
+        kotlin.concurrent.thread(isDaemon = true) {
+            val latest = runCatching {
+                val c = java.net.URL("https://raw.githubusercontent.com/kran1981/Test-tunnel/main/version.txt")
+                    .openConnection() as java.net.HttpURLConnection
+                c.connectTimeout = 10_000
+                c.readTimeout = 10_000
+                c.useCaches = false
+                try {
+                    if (c.responseCode != 200) null
+                    else c.inputStream.bufferedReader().use { it.readLine() }?.trim()?.substringAfterLast('.')?.toIntOrNull()
+                } finally {
+                    c.disconnect()
+                }
+            }.getOrNull() ?: return@thread
+            if (latest > com.payloadtunnel.BuildConfig.VERSION_CODE) runOnUiThread { showUpdate(latest) }
+        }
+    }
+
+    private fun showUpdate(version: Int) {
+        if (isFinishing || isDestroyed || updateDialog?.isShowing == true) return
+        val link = "https://github.com/kran1981/Test-tunnel/releases/download/v1.0.$version/PayloadTunnel-v1.0.$version.apk"
+        updateDialog = android.app.AlertDialog.Builder(this)
+            .setTitle("Вышла новая версия")
+            .setMessage("Скачайте файл, откройте его и нажмите «Обновить». Старое приложение не удаляйте.")
+            .setPositiveButton("Обновить") { _, _ ->
+                runCatching {
+                    startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(link)))
+                }.onFailure { Toast.makeText(this, "Не найден браузер", Toast.LENGTH_LONG).show() }
+            }
+            .setNegativeButton("Позже", null)
+            .show()
+    }
+
+''' + "    private fun compromised(): Boolean")
+print("OK: update notice")
+
 print("OK:", name)
