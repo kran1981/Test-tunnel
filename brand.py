@@ -205,4 +205,163 @@ fun AutoTimeScreen(onOpenSettings: () -> Unit) {
 }
 """)
 print("OK: auto time")
+# просить телефон не экономить батарею на приложении, чтобы VPN не выключался
+vless_tls("app/src/main/AndroidManifest.xml",
+          '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
+          '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n'
+          '    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />')
+vless_tls(ui + "MainActivity.kt",
+          "    private fun connect(profile: Profile) {\n",
+          "    private var batteryAsked = false\n"
+          "    private var batteryPending: Profile? = null\n"
+          "    private val batteryRequest = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {\n"
+          "        val profile = batteryPending\n"
+          "        batteryPending = null\n"
+          "        if (profile != null) connect(profile)\n"
+          "    }\n\n"
+          "    private fun askBattery(profile: Profile): Boolean {\n"
+          "        val power = getSystemService(android.os.PowerManager::class.java)\n"
+          "        if (batteryAsked || power.isIgnoringBatteryOptimizations(packageName)) return false\n"
+          "        batteryAsked = true\n"
+          "        batteryPending = profile\n"
+          "        val request = android.content.Intent(\n"
+          "            android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,\n"
+          "            android.net.Uri.parse(\"package:\" + packageName),\n"
+          "        )\n"
+          "        return runCatching { batteryRequest.launch(request) }.isSuccess\n"
+          "    }\n\n"
+          "    private fun connect(profile: Profile) {\n"
+          "        if (askBattery(profile)) return\n")
+print("OK: battery")
+# меню (три черточки слева вверху): пункт «Оптимизация батареи»
+account_kt = ui + "AccountScreen.kt"
+vless_tls(account_kt, "            // Your ID", "            BatteryRows()\n\n            // Your ID")
+with open(account_kt, "a", encoding="utf-8") as f:
+    f.write("""
+@Composable
+private fun BatteryRows() {
+    val context = LocalContext.current
+    fun open(intent: android.content.Intent): Boolean = runCatching { context.startActivity(intent) }.isSuccess
+    val appPage = android.content.Intent(
+        android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        android.net.Uri.parse("package:" + context.packageName),
+    )
+    // на этих телефонах есть отдельный список «Автозапуск»
+    val autostart = when (android.os.Build.MANUFACTURER.lowercase()) {
+        "xiaomi" -> "com.miui.securitycenter" to "com.miui.permcenter.autostart.AutoStartManagementActivity"
+        "huawei", "honor" -> "com.huawei.systemmanager" to "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"
+        "oppo", "realme" -> "com.coloros.safecenter" to "com.coloros.safecenter.permission.startup.StartupAppListActivity"
+        "vivo" -> "com.vivo.permissionmanager" to "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"
+        else -> null
+    }
+    RowAction(Icons.Filled.Shield, "Оптимизация батареи", "Чтобы VPN не выключался: Батарея → Без ограничений") { open(appPage) }
+    if (autostart != null) {
+        RowAction(Icons.Filled.Refresh, "Автозапуск", "Включите это приложение в списке") {
+            val screen = android.content.Intent().setClassName(autostart.first, autostart.second)
+            if (!open(screen)) open(appPage)
+        }
+    }
+}
+""")
+print("OK: battery menu")
+# русский язык (технические строки в журнале остаются на английском)
+RU = {
+    "ui/MainActivity.kt": {
+        "VPN permission is required to connect.": "Чтобы подключиться, разрешите VPN.",
+        "VPN permission denied": "Нет разрешения на VPN",
+        "Can't reach the server.": "Нет связи с сервером.",
+    },
+    "ui/GateScreens.kt": {
+        "Loading servers…": "Загрузка серверов…", "Access blocked": "Доступ заблокирован",
+        "Can't reach the server": "Нет связи с сервером", "Retry": "Повторить",
+    },
+    "ui/AccountScreen.kt": {
+        "Account": "Меню", "Back": "Назад", "Share connection": "Раздать VPN",
+        "Let a PC on the same hotspot/Wi-Fi use this tunnel": "Для компьютера или телефона в той же сети Wi-Fi",
+        "On your PC set an HTTP or SOCKS5 proxy to:": "На другом устройстве укажите прокси HTTP или SOCKS5:",
+        "Copied": "Скопировано", "Copy": "Копировать",
+        "Connect the VPN, then share starts automatically. Your PC must be on this phone's hotspot or the same Wi-Fi.":
+            "Подключите VPN, и раздача включится сама. Другое устройство должно быть в точке доступа этого телефона или в той же сети Wi-Fi.",
+        "Refresh servers": "Обновить серверы", "Fetch the latest server list": "Загрузить свежий список",
+        "Servers updated": "Серверы обновлены", "Your ID": "Ваш ID", "ID copied": "ID скопирован",
+        "Send this ID to the admin to get access.": "Отправьте этот ID администратору, чтобы получить доступ.",
+    },
+    "ui/HomeScreen.kt": {
+        "Account": "Меню", "Refresh servers": "Обновить серверы", "Servers updated": "Серверы обновлены",
+        "Sharing · PC proxy ${share.address}:${share.port}": "Раздача · прокси ${share.address}:${share.port}",
+        "Download": "Загрузка", "Upload": "Отдача",
+        "Disconnect": "Отключить", "Stopping…": "Отключение…", "Cancel": "Отмена", "Connect": "Подключить",
+    },
+    "ui/LogScreen.kt": {
+        "Logs": "Журнал", "Copy log": "Копировать журнал", "Log copied": "Журнал скопирован",
+        "Clear log": "Очистить журнал", "No log entries yet": "Записей пока нет",
+    },
+    "ui/Nav.kt": {"Speed": "Скорость", "Logs": "Журнал"},
+    "ui/Pickers.kt": {
+        "SSH · direct": "SSH · напрямую", "Search config name": "Поиск по названию", "Nothing found": "Ничего не найдено",
+        "No server": "Нет сервера", "Server": "Сервер", "${entry!!.size} configs": "Вариантов: ${entry!!.size}",
+        "Tap to add one": "Нажмите, чтобы выбрать", "Config": "Настройка", "Choose server": "Выберите сервер",
+        "Servers": "Серверы", "${e.size} configs": "Вариантов: ${e.size}",
+        "Recommended": "Рекомендуем", "All configs": "Все настройки", "Configs": "Настройки",
+    },
+    "ui/SpeedScreen.kt": {
+        "Speed Test": "Скорость", "Back": "Назад", "About": "Справка", "Ping - ": "Пинг - ",
+        "${state.pingMs}ms": "${state.pingMs} мс", "Not connected": "Не подключено", "Total - ": "Всего - ",
+        "Download": "Загрузка", "Upload": "Отдача", "Peak": "Максимум", "Last 40 seconds": "Последние 40 секунд",
+        "Live speed": "Скорость сейчас",
+        "The gauge shows the live download speed of all traffic in the tunnel. ":
+            "Прибор показывает текущую скорость загрузки через VPN. ",
+        "Ping is the time to open a connection through your SSH server.": "Пинг: время открытия соединения через ваш сервер.",
+        "%.2f Mbps": "%.2f Мбит/с", "%.0f Kbps": "%.0f Кбит/с",
+    },
+    "core/TunnelStatus.kt": {
+        "Disconnected": "Отключено", "Connecting": "Подключение", "Sending payload": "Отправка запроса",
+        "Authenticating": "Вход на сервер", "Connected": "Подключено", "Reconnecting": "Переподключение",
+        "Disconnecting": "Отключение", "Error": "Ошибка",
+    },
+    "vpn/TunnelVpnService.kt": {
+        "No server selected": "Сервер не выбран", "Connecting to ${p.name}…": "Подключение к ${p.name}…",
+        "Connecting to ${p.group.ifBlank { p.name }}…": "Подключение к ${p.group.ifBlank { p.name }}…",
+        "Connection lost, reconnecting…": "Связь потеряна, переподключение…", "Connection lost": "Связь потеряна",
+        "Reconnecting in ${wait / 1000}s…": "Повтор через ${wait / 1000} с…",
+        "Securing connection…": "Защищаем соединение…", "Authenticating…": "Вход на сервер…",
+        "Connected": "Подключено", "Disconnected": "Отключено", "Access blocked.": "Доступ заблокирован.",
+        "Stopped sharing": "Раздача остановлена",
+        "Couldn't connect to this server. Try another one.": "Не удалось подключиться к серверу. Выберите другой.",
+        "Couldn't sign in to this server. Try another one.": "Не удалось войти на сервер. Проверьте оплату или выберите другой.",
+        "Couldn't connect. Check your internet or try another server.": "Не удалось подключиться. Проверьте интернет или выберите другой сервер.",
+        "Connected · ↑ ${formatSpeed(upSpeed)} ↓ ${formatSpeed(downSpeed)} · ${formatBytes(up + down)}":
+            "Подключено · ↑ ${formatSpeed(upSpeed)} ↓ ${formatSpeed(downSpeed)} · ${formatBytes(up + down)}",
+    },
+    "net/ApiClient.kt": {
+        "Can't reach the server. Check your connection.": "Нет связи с сервером. Проверьте интернет.",
+        "Request failed": "Ошибка запроса", "Access denied.": "Доступ запрещён.",
+        "Too many requests, try again shortly.": "Слишком много запросов, подождите немного.",
+        "Server error ($status).": "Ошибка сервера ($status).",
+        "Secure connection failed.": "Ошибка защищённого соединения.",
+        "Secure connection check failed.": "Проверка защиты не пройдена.",
+    },
+    "security/SecurityGuard.kt": {
+        "This copy of the app has been modified or re-signed. Install the official version.": "Приложение изменено. Установите официальную версию.",
+        "This device appears to be rooted. For your safety the VPN is disabled here.": "На телефоне есть root. VPN отключён для безопасности.",
+        "A traffic-capture app ($captureApp) is installed. Remove it to continue.": "Установлено приложение перехвата трафика ($captureApp). Удалите его.",
+        "A network proxy / capture tool is active. Turn it off to continue.": "Включён прокси или перехват трафика. Отключите его.",
+        "A debugger is attached. Close it to continue.": "Подключён отладчик. Закройте его.",
+    },
+}
+for file, table in RU.items():
+    path = "app/src/main/java/com/payloadtunnel/" + file
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    for en, ru in table.items():
+        if '"' + en + '"' in text:
+            text = text.replace('"' + en + '"', '"' + ru + '"')
+        else:
+            print("ПРОПУСК:", file, en)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+strings = "app/src/main/res/values/strings.xml"
+vless_tls(strings, ">VPN status<", ">Состояние VPN<")
+vless_tls(strings, ">Disconnect<", ">Отключить<")
+print("OK: russian")
 print("OK:", name)
