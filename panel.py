@@ -113,7 +113,7 @@ def page():
             head += ('<form method="post" action="/admin/client">' + hid("device", p["device"]) + inp("name", "Имя клиента") + options(None)
                      + inp("login", "Логин") + inp("password", "Пароль (для VLESS: UUID)") + paid_input("")
                      + '<label><input type="checkbox" name="create" value="1" checked style="display:inline;width:auto"> Создать пользователя на VPS (пароль можно не писать, срок по умолчанию 90 дней)</label>'
-                     + inp("limit", "Лимит устройств на VPS", 1) + "<button>Добавить клиента</button></form>")
+                     + inp("limit", "Лимит устройств на VPS", 2) + "<button>Добавить клиента</button></form>")
         else:
             head += "<p>Сначала добавь сервер.</p>"
         out.append(head + button("forget", "Убрать", hid("device", p["device"]), True) + "</details>")
@@ -121,10 +121,6 @@ def page():
     out.append("<h2>Клиенты</h2>")
     in_net = app_online() | ssh_online()
     out.append(f"<p>🟢 Сейчас в сети: <b>{len(in_net)}</b></p>")
-    for c in q("SELECT * FROM clients ORDER BY name"):
-        if c["device"] in in_net:
-            srv = by_id.get(c["server"])
-            out.append(f'<p>🟢 {e(c["name"])} (ID {e(c["device"][:8])}) · <b>{e(srv["name"] if srv else "сервер удалён")}</b></p>')
     out.append(button("online", "Обновить и показать нагрузку"))
     if ONLINE["at"]:
         total = sum(len(u) for u in ONLINE["users"].values())
@@ -141,14 +137,17 @@ def page():
                        f'Процессор {cpu}% · память {mem}%<br>'
                        f'Трафик: приём {rx / 1000:.1f} · отдача {tx / 1000:.1f} Мбит/с</p>')
     out.append('<input id="find" type="search" placeholder="Поиск: ID, имя, логин, сервер" autocomplete="off" autocapitalize="off">')
+    groups = {}  # сервер -> его клиенты; кто в сети, тот выше
     for c in q("SELECT * FROM clients ORDER BY name"):
+        groups.setdefault(c["server"] if c["server"] in by_id else 0, []).append(c)
+    def client_card(c):
         d = hid("device", c["device"])
         srv = by_id.get(c["server"])
         server_name = srv["name"] if srv else "сервер удалён"
         online = c["device"] in in_net
         mark = "🟢 " if online else ""
         search = " ".join([c["device"], c["name"] or "", c["login"] or "", server_name, "в сети" if online else ""]).lower()
-        out.append(f'<details data-s="{e(search)}"><summary>{mark}{e(c["name"])} (ID {e(c["device"][:8])}) · <b>{e(server_name)}</b>{e(status(c))}</summary>'
+        return (f'<details data-s="{e(search)}"><summary>{mark}{e(c["name"])} (ID {e(c["device"][:8])}){e(status(c))}</summary>'
                    + '<form method="post" action="/admin/client">' + d + inp("name", "Имя клиента", c["name"]) + options(c["server"])
                    + inp("login", "Логин", c["login"]) + inp("password", "Пароль (для VLESS: UUID)", c["password"]) + paid_input(c["paid"] or "") + "<button>Сохранить</button></form>"
                    + ("<p>⚠️ VPS не отключит этого клиента: впиши его логин из ASV2.</p>" if xmanaged(srv) and not c["login"] else "")
@@ -158,8 +157,25 @@ def page():
                    + button("extend", "Оплатил: +90 дней", d, True)
                    + button("block", "Разблокировать" if c["blocked"] else "Заблокировать", d)
                    + button("delete", "Удалить клиента", d, True) + "</details>")
-    out.append("<script>document.getElementById('find').oninput=function(){var t=this.value.trim().toLowerCase();"
-               "document.querySelectorAll('details[data-s]').forEach(function(x){x.style.display=x.dataset.s.indexOf(t)<0?'none':''})}</script>")
+    for sid in [s["id"] for s in servers] + [0]:
+        group = groups.get(sid)
+        if not group:
+            continue
+        group.sort(key=lambda c: c["device"] not in in_net)
+        live = sum(c["device"] in in_net for c in group)
+        title = by_id[sid]["name"] if sid else "Сервер удалён"
+        out.append(f'<details data-g="{sid}"><summary><b>{e(title)}</b> — {"🟢 " if live else ""}в сети {live} из {len(group)}</summary>'
+                   + "".join(client_card(c) for c in group) + "</details>")
+    # поиск раскрывает нужные серверы; какие серверы были открыты, помнится до закрытия вкладки
+    out.append("<script>(function(){var G=[].slice.call(document.querySelectorAll('details[data-g]')),find=document.getElementById('find'),mem=[];"
+               "try{mem=JSON.parse(sessionStorage.getItem('open')||'[]')}catch(x){}"
+               "function own(){G.forEach(function(g){g.open=mem.indexOf(g.dataset.g)>=0})}own();"
+               "G.forEach(function(g){g.firstElementChild.onclick=function(){if(find.value.trim())return;"
+               "var k=g.dataset.g;mem=mem.filter(function(x){return x!==k});if(!g.open)mem.push(k);"
+               "try{sessionStorage.setItem('open',JSON.stringify(mem))}catch(x){}}});"
+               "find.oninput=function(){var t=find.value.trim().toLowerCase();G.forEach(function(g){var n=0;"
+               "g.querySelectorAll('details[data-s]').forEach(function(x){var ok=x.dataset.s.indexOf(t)>=0;x.style.display=ok?'':'none';if(ok)n++});"
+               "g.style.display=n?'':'none';if(t)g.open=n>0});if(!t)own()}})()</script>")
     out.append("<script>document.querySelectorAll('textarea[data-sub]').forEach(function(x){x.value=location.origin+x.dataset.sub})</script>")
     out.append("<script>document.querySelectorAll('button.copy').forEach(function(b){b.onclick=function(){"
                "var t=b.previousElementSibling.querySelector('textarea');t.select();"
@@ -415,9 +431,9 @@ def admin_action(action, f):
             if not 1 <= days <= 3660:
                 return say(False, "проверь дату «Оплачен до»")
             try:
-                limit = max(1, min(int(f.get("limit") or 1), 100))
+                limit = max(1, min(int(f.get("limit") or 2), 100))
             except ValueError:
-                limit = 1
+                limit = 2
             ok, text = vps(server, "add", login, str(days), str(limit), stdin=password + "\n")
             say(ok, text)
             if not ok:
