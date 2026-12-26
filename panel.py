@@ -153,6 +153,7 @@ def page():
                    + inp("login", "Логин", c["login"]) + inp("password", "Пароль (для VLESS: UUID)", c["password"]) + paid_input(c["paid"] or "") + "<button>Сохранить</button></form>"
                    + ("<p>⚠️ VPS не отключит этого клиента: впиши его логин из ASV2.</p>" if xmanaged(srv) and not c["login"] else "")
                    + (f'<label>Ссылка VLESS<textarea rows="6" readonly onclick="this.select()">{e(vless_link(c, srv))}</textarea></label>'
+                      '<button type="button" class="copy">Копировать</button>'
                       if srv and srv["wspath"] else "")
                    + button("extend", "Оплатил: +90 дней", d, True)
                    + button("block", "Разблокировать" if c["blocked"] else "Заблокировать", d)
@@ -160,6 +161,11 @@ def page():
     out.append("<script>document.getElementById('find').oninput=function(){var t=this.value.trim().toLowerCase();"
                "document.querySelectorAll('details[data-s]').forEach(function(x){x.style.display=x.dataset.s.indexOf(t)<0?'none':''})}</script>")
     out.append("<script>document.querySelectorAll('textarea[data-sub]').forEach(function(x){x.value=location.origin+x.dataset.sub})</script>")
+    out.append("<script>document.querySelectorAll('button.copy').forEach(function(b){b.onclick=function(){"
+               "var t=b.previousElementSibling.querySelector('textarea');t.select();"
+               "function ok(){b.textContent='✅ Скопировано';setTimeout(function(){b.textContent='Копировать'},2000)}"
+               "function old(){if(document.execCommand('copy'))ok()}"
+               "if(navigator.clipboard)navigator.clipboard.writeText(t.value).then(ok,old);else old()}})</script>")
     vless = [s for s in servers if s["wspath"]]
     if vless:
         out.append('<details><summary>+ Добавить iPhone-клиента (VLESS)</summary><form method="post" action="/admin/iphone">'
