@@ -1,0 +1,81 @@
+#!/bin/bash
+# Подключает VPS к панели: ставит /usr/local/sbin/panel-vpn и ключ панели,
+# которым можно выполнить только этот скрипт.
+# Запуск: bash vps-setup.sh IP_ПАНЕЛИ ssh-ed25519 КЛЮЧ
+set -eu
+[ "$(id -u)" = 0 ] || { echo "Запусти от root"; exit 1; }
+[ $# -ge 3 ] || { echo "Не хватает параметров: скопируй команду из панели целиком"; exit 1; }
+command -v asv2 >/dev/null || { echo "На этом сервере нет asv2"; exit 1; }
+ip="$1"; type="$2"; key="$3"
+[[ $ip =~ ^[0-9.]+$ && $type == ssh-ed25519 && $key =~ ^[A-Za-z0-9+/=]+$ ]] || { echo "Неверные параметры"; exit 1; }
+
+cat > /usr/local/sbin/panel-vpn <<'HELPER'
+#!/bin/bash
+# Единственное, что разрешено ключу панели: ping, add, expire, lock, unlock.
+set -u
+set -f
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C HOME=/root
+fail() { echo "PANEL_ERR $*"; exit 1; }
+ok() { echo "PANEL_OK $*"; exit 0; }
+read -r op user a1 a2 <<<"${SSH_ORIGINAL_COMMAND:-}"
+[ "${op:-}" = ping ] && ok "связь есть"
+[[ ${user:-} =~ ^[A-Za-z][A-Za-z0-9_-]{2,31}$ ]] || fail "плохой логин: латинские буквы и цифры, от 3 знаков"
+
+vpnuser() {   # не даём трогать системные и админские учётки
+    local uid
+    uid=$(id -u "$user" 2>/dev/null) || fail "пользователя $user нет на VPS"
+    (( uid >= 1000 && uid < 65000 )) || fail "$user — системная учётка"
+    id -nG "$user" | tr ' ' '\n' | grep -qxE 'root|sudo|wheel|admin' && fail "$user — учётка администратора"
+    return 0
+}
+expiry() { getent shadow "$user" | cut -d: -f8; }
+state() { passwd -S "$user" | awk '{print $2}'; }
+
+case "${op:-}" in
+add)
+    [[ ${a1:-} =~ ^[0-9]{1,4}$ && ${a2:-} =~ ^[0-9]{1,3}$ ]] || fail "неверный срок или лимит"
+    id "$user" >/dev/null 2>&1 && fail "пользователь $user уже есть на VPS: сними галочку «Создать на VPS»"
+    read -r pw || true
+    [[ ${pw:-} =~ ^[A-Za-z0-9]{4,64}$ ]] || fail "пароль: только латинские буквы и цифры, от 4 знаков"
+    asv2 add-ssh --user "$user" --pass "$pw" --days "$a1" --limit "$a2" >/dev/null 2>&1 </dev/null
+    id "$user" >/dev/null 2>&1 || fail "asv2 не создал пользователя"
+    ok "создан $user" ;;
+expire)       # a1 = дата отключения на VPS
+    [[ ${a1:-} =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || fail "неверная дата"
+    vpnuser
+    secs=$(date -u -d "$a1" +%s) || fail "неверная дата"
+    target=$(( secs / 86400 ))
+    cur=$(expiry)
+    if [[ $cur =~ ^[0-9]+$ ]] && (( target > cur )); then
+        asv2 renew-ssh --user "$user" --days $(( target - cur )) >/dev/null 2>&1 </dev/null
+    fi
+    [ "$(expiry)" = "$target" ] || usermod -e "$a1" "$user"
+    [ "$(expiry)" = "$target" ] || fail "срок не изменился"
+    ok "$user действует до $a1" ;;
+lock)
+    vpnuser
+    asv2 lock-ssh --user "$user" >/dev/null 2>&1 </dev/null
+    [ "$(state)" = L ] || fail "не удалось заблокировать $user"
+    ok "$user заблокирован" ;;
+unlock)
+    vpnuser
+    [ "$(state)" = L ] && asv2 unlock-ssh --user "$user" >/dev/null 2>&1 </dev/null
+    [ "$(state)" = L ] && fail "не удалось разблокировать $user"
+    ok "$user разблокирован" ;;
+*) fail "неизвестная команда" ;;
+esac
+HELPER
+chown root:root /usr/local/sbin/panel-vpn
+chmod 755 /usr/local/sbin/panel-vpn
+
+mkdir -p /root/.ssh && chmod 700 /root/.ssh
+f=/root/.ssh/authorized_keys
+touch "$f"; cp "$f" "$f.before-panel"
+{ grep -v ' freeternet-panel$' "$f.before-panel" || true
+  echo "restrict,from=\"$ip\",command=\"/usr/local/sbin/panel-vpn\" $type $key freeternet-panel"
+} > "$f"
+chmod 600 "$f"
+if sshd -T 2>/dev/null | grep -qx 'permitrootlogin no'; then
+    echo "ВНИМАНИЕ: на сервере запрещён вход root, панель не подключится"
+fi
+echo "Готово: сервер подключён к панели"
