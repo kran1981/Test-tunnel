@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Панель: серверы, клиенты, выдача конфига приложению."""
-import base64, datetime, getpass, hashlib, hmac, html, json, os, re, secrets, shutil, socket, sqlite3, smtplib, ssl, string, subprocess, sys, threading, time, urllib.error, urllib.request
+import base64, datetime, getpass, hashlib, hmac, html, io, json, os, re, secrets, shutil, socket, sqlite3, smtplib, ssl, string, subprocess, sys, tarfile, tempfile, threading, time, urllib.error, urllib.request
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlencode
@@ -43,6 +43,7 @@ def init():
     if "mgmt" not in [r["name"] for r in q("PRAGMA table_info(servers)")]:
         q("ALTER TABLE servers ADD COLUMN mgmt TEXT DEFAULT ''")
     q("CREATE TABLE IF NOT EXISTS pending(device TEXT PRIMARY KEY, seen REAL)")
+    q("CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)")
     q("CREATE TABLE IF NOT EXISTS news(id INTEGER PRIMARY KEY AUTOINCREMENT, mark TEXT UNIQUE, at REAL)")
 
 def e(v):
@@ -124,6 +125,7 @@ def page():
     out.append(f"<p>🟢 Сейчас в сети: <b>{len(in_net)}</b></p>")
     if os.environ.get("TG_TOKEN"):
         out.append(f"<p>Телеграм: {e(TG_STATE['text'])}</p>")
+    out.append(f"<p>Копия панели: {e(backup_status())}</p>")
     out.append(button("online", "Обновить и показать нагрузку"))
     if ONLINE["at"]:
         total = sum(len(u) for u in ONLINE["users"].values())
@@ -519,9 +521,9 @@ def admin_action(action, f):
 TG_STATE = {"text": "подключаюсь"}
 TG_CONTENT = ("text", "photo", "video", "document", "audio", "voice", "video_note", "animation", "sticker", "poll", "location", "contact", "story")
 
-def tg(token, method, params, wait=20):
+def tg(token, method, params, wait=20, kind="application/json"):
     url = os.environ.get("TG_API", "https://api.telegram.org") + f"/bot{token}/{method}"
-    req = urllib.request.Request(url, json.dumps(params).encode(), {"Content-Type": "application/json"})
+    req = urllib.request.Request(url, params if isinstance(params, bytes) else json.dumps(params).encode(), {"Content-Type": kind})
     try:
         with urllib.request.urlopen(req, timeout=wait) as answer:
             return json.load(answer)["result"]
@@ -562,6 +564,14 @@ def watch_telegram():
                 owner, anonymous = tg_owner(token, chat)
                 checked = time.time()
             for u in tg_updates(token, offset):
+                private = u.get("message") or {}
+                if owner and private.get("chat", {}).get("id") == owner and private.get("text", "").strip().lower() == "/backup":
+                    offset = u["update_id"] + 1
+                    if os.environ.get("BACKUP_PASSWORD"):
+                        send_backup()
+                    else:
+                        tg(token, "sendMessage", {"chat_id": owner, "text": "Копия не настроена. На сервере панели: python3 /opt/panel/panel.py backup"})
+                    continue
                 mark = tg_mark(u, chat, owner, anonymous)
                 if mark:
                     q("INSERT OR IGNORE INTO news(mark, at) VALUES(?,?)", mark, time.time())
@@ -578,6 +588,92 @@ def news(after):
     last = q("SELECT COALESCE(MAX(id), 0) n FROM news")[0]["n"]
     count = q("SELECT COUNT(*) n FROM news WHERE id>?", after)[0]["n"] if after >= 0 else 0
     return {"last": last, "count": count}
+
+# ---- резервная копия панели владельцу группы в личку от бота ----
+MAGIC = b"FTPANEL1"
+BACKUP_FILES = ("data.db", "id_ed25519", "id_ed25519.pub", "known_hosts", "env")
+BACKUP_ERROR = {"text": ""}
+BACKUP_LOCK = threading.Lock()
+
+def env_path():
+    return os.environ.get("PANEL_ENV", "/opt/panel/env")
+
+def backup_key(password, salt):
+    return hashlib.scrypt(password.encode(), salt=salt, n=2**15, r=8, p=1, maxmem=2**26, dklen=32)
+
+def make_backup(password):
+    folder, packed = os.path.dirname(os.path.abspath(DB)), io.BytesIO()
+    with tempfile.TemporaryDirectory() as tmp, tarfile.open(fileobj=packed, mode="w:gz") as tar:
+        copy = os.path.join(tmp, "data.db")
+        src, dst = sqlite3.connect(DB, timeout=30), sqlite3.connect(copy)
+        try:
+            src.backup(dst)
+        finally:
+            src.close()
+            dst.close()
+        for name in BACKUP_FILES:
+            path = copy if name == "data.db" else env_path() if name == "env" else os.path.join(folder, name)
+            if os.path.exists(path):
+                tar.add(path, name)
+    salt, nonce = os.urandom(16), os.urandom(12)
+    return MAGIC + salt + nonce + AESGCM(backup_key(password, salt)).encrypt(nonce, packed.getvalue(), MAGIC)
+
+def open_backup(blob, password):
+    """Возвращает {имя: содержимое}. Ошибка, если пароль неверный или файл повреждён."""
+    if blob[:8] != MAGIC:
+        raise ValueError("это не копия панели")
+    try:
+        data = AESGCM(backup_key(password, blob[8:24])).decrypt(blob[24:36], blob[36:], MAGIC)
+    except Exception:
+        raise ValueError("неверный пароль или файл повреждён") from None
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        return {m.name: tar.extractfile(m).read() for m in tar.getmembers() if m.isfile() and m.name in BACKUP_FILES}
+
+def setting(k):
+    rows = q("SELECT v FROM settings WHERE k=?", k)
+    return rows[0]["v"] if rows else ""
+
+def send_backup():
+    with BACKUP_LOCK:
+        try:
+            token = os.environ["TG_TOKEN"]
+            owner, _ = tg_owner(token, int(os.environ["TG_CHAT"]))
+            if not owner:
+                raise RuntimeError("бот не видит владельца группы")
+            now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3)))
+            clients = q("SELECT COUNT(*) n FROM clients")[0]["n"]
+            blob, edge = make_backup(os.environ["BACKUP_PASSWORD"]), secrets.token_hex(16)
+            fields = {"chat_id": owner, "disable_notification": "true", "caption": f"Копия панели {now:%d.%m.%Y %H:%M}, клиентов: {clients}"}
+            body = b"".join(f'--{edge}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in fields.items())
+            body += (f'--{edge}\r\nContent-Disposition: form-data; name="document"; filename="panel-{now:%Y-%m-%d}.bak"\r\n'
+                     "Content-Type: application/octet-stream\r\n\r\n").encode() + blob + f"\r\n--{edge}--\r\n".encode()
+            tg(token, "sendDocument", body, 120, f"multipart/form-data; boundary={edge}")
+            q("INSERT OR REPLACE INTO settings VALUES('backup', ?)", now.isoformat())
+            BACKUP_ERROR["text"] = ""
+        except Exception as err:
+            text = f"{type(err).__name__}: {err}"
+            if "initiate conversation" in text or "chat not found" in text:
+                text = "открой своего бота в Телеграме и нажми «Старт»"
+            BACKUP_ERROR["text"] = text
+
+def backup_status():
+    if not (os.environ.get("BACKUP_PASSWORD") and os.environ.get("TG_TOKEN")):
+        return "не настроена"
+    last = setting("backup")
+    text = f"отправлена {datetime.datetime.fromisoformat(last):%d.%m.%Y %H:%M}" if last else "ещё не отправлялась"
+    return text + (f" — ❌ {BACKUP_ERROR['text']}" if BACKUP_ERROR["text"] else "")
+
+def daily_backup():
+    """Раз в день после 4 утра по Минску; если не вышло, пробует снова через 10 минут."""
+    while True:
+        try:
+            now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3)))
+            last = setting("backup")
+            if not last or (now.hour >= 4 and last[:10] < now.date().isoformat()):
+                send_backup()
+        except Exception as err:
+            print("daily_backup:", type(err).__name__, flush=True)
+        time.sleep(600)
 
 # ---- письма о входах ----
 SMTP_HOSTS = {"gmail.com": "smtp.gmail.com", "mail.ru": "smtp.mail.ru", "bk.ru": "smtp.mail.ru", "inbox.ru": "smtp.mail.ru",
@@ -777,6 +873,8 @@ def serve():
     threading.Thread(target=watch_online, daemon=True).start()
     if os.environ.get("TG_TOKEN") and os.environ.get("TG_CHAT"):
         threading.Thread(target=watch_telegram, daemon=True).start()
+        if os.environ.get("BACKUP_PASSWORD"):
+            threading.Thread(target=daily_backup, daemon=True).start()
     server.serve_forever()
 
 def install():
@@ -864,6 +962,59 @@ def setup_telegram():
             return
     sys.exit("Сообщений не пришло. Проверь, что бот в группе и он администратор, и запусти снова.")
 
+def setup_backup():
+    lines = [l for l in open(env_path()).read().splitlines() if not l.startswith("BACKUP_PASSWORD=")]
+    if not any(l.startswith("TG_TOKEN=") for l in lines):
+        sys.exit("Сначала подключи бота: python3 /opt/panel/panel.py telegram")
+    print("Придумай пароль для копий: латинские буквы и цифры, от 10 знаков.\nЗапиши его отдельно: без него копию не открыть.")
+    password = getpass.getpass("Пароль (при вводе не виден): ").strip()
+    if not re.fullmatch(r"[A-Za-z0-9]{10,64}", password):
+        sys.exit("Нужны только латинские буквы и цифры, от 10 знаков. Ничего не изменено.")
+    if getpass.getpass("Ещё раз: ").strip() != password:
+        sys.exit("Пароли не совпали. Ничего не изменено.")
+    input("Открой своего бота в Телеграме, нажми «Старт», потом нажми здесь Enter: ")
+    with open(env_path(), "w") as f:
+        f.write("\n".join(lines + ["BACKUP_PASSWORD=" + password]) + "\n")
+    subprocess.run(["systemctl", "restart", "panel"], check=True)
+    print("Готово. Первая копия придёт в течение минуты, если сегодня её ещё не было. Прислать сразу: напиши боту /backup")
+
+def restore(path):
+    try:
+        files = open_backup(open(path, "rb").read(), getpass.getpass("Пароль копии (при вводе не виден): ").strip())
+    except (OSError, ValueError) as err:
+        sys.exit(f"Не открыть копию: {err}. Ничего не изменено.")
+    if "data.db" not in files or "env" not in files:
+        sys.exit("В копии не хватает файлов. Ничего не изменено.")
+    folder = os.path.dirname(os.path.abspath(DB))
+    fd, test = tempfile.mkstemp()
+    try:
+        os.write(fd, files["data.db"])
+        os.close(fd)
+        c = sqlite3.connect(test)
+        good, clients = c.execute("PRAGMA integrity_check").fetchone()[0], c.execute("SELECT COUNT(*) FROM clients").fetchone()[0]
+        c.close()
+    except sqlite3.Error as err:
+        sys.exit(f"База в копии повреждена: {err}. Ничего не изменено.")
+    finally:
+        os.remove(test)
+    if good != "ok":
+        sys.exit("База в копии повреждена. Ничего не изменено.")
+    if input(f"В копии клиентов: {clients}. Заменить ими всё, что сейчас в панели? (да/нет): ").strip().lower() not in ("да", "д", "y", "yes"):
+        sys.exit("Отменено. Ничего не изменено.")
+    subprocess.run(["systemctl", "stop", "panel"], check=True)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    old = f"{folder}/before-restore-{int(time.time())}"
+    os.mkdir(old, 0o700)
+    for name in BACKUP_FILES + ("data.db-wal", "data.db-shm", "data.db-journal"):
+        target = env_path() if name == "env" else os.path.join(folder, name)
+        if os.path.exists(target):
+            shutil.move(target, os.path.join(old, name))
+        if name in files:
+            with open(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+                f.write(files[name])
+    subprocess.run(["systemctl", "start", "panel"], check=True)
+    print(f"Готово, клиентов: {clients}. Прежние данные лежат в {old}")
+
 if __name__ == "__main__":
     command = sys.argv[1:]
     if command == ["install"]:
@@ -872,5 +1023,9 @@ if __name__ == "__main__":
         setup_mail()
     elif command == ["telegram"]:
         setup_telegram()
+    elif command == ["backup"]:
+        setup_backup()
+    elif len(command) == 2 and command[0] == "restore":
+        restore(command[1])
     else:
         serve()
