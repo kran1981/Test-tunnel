@@ -198,7 +198,7 @@ def vless_link(c, s):
     sni = s["sni"] or s["host"]
     params = urlencode({"encryption": "none", "security": "tls", "sni": sni, "type": "ws",
                         "host": s["wshost"] or sni, "path": s["wspath"]})
-    return f'vless://{c["password"].strip()}@{s["host"]}:{s["port"]}?{params}#{quote(s["name"])}'
+    return f'vless://{c["password"].strip()}@{s["host"]}:{s["port"]}?{params}#{quote(c["name"] or s["name"])}'
 
 def subscription(token):
     """Подписка по секретной ссылке: None — ссылки нет, пустая — доступ закрыт."""
