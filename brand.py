@@ -305,6 +305,14 @@ private fun PrivateDnsRow() {
 }
 """)
 print("OK: private dns menu")
+# версия приложения под названием на главном экране
+title = f'Text("{name}", color = TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)'
+vless_tls(home_kt, "            " + title + "\n",
+          "            Column(horizontalAlignment = Alignment.CenterHorizontally) {\n"
+          "                " + title + "\n"
+          '                Text("v" + com.payloadtunnel.BuildConfig.VERSION_NAME, color = TextSecondary, fontSize = 11.sp)\n'
+          "            }\n")
+print("OK: version")
 # нижнее меню: кнопка группы в Телеграме
 nav_kt = ui + "Nav.kt"
 vless_tls(nav_kt, "import androidx.compose.material.icons.automirrored.outlined.ReceiptLong\n",
