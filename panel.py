@@ -109,8 +109,15 @@ def page():
     waiting = q("SELECT * FROM pending ORDER BY seen DESC")
     if not waiting:
         out.append("<p>Пусто</p>")
+    names = {s["id"]: s["name"] for s in servers}
+    olds = "".join(f'<option value="{e(c["device"])}">{e(c["name"])} · {e(names.get(c["server"], "сервер удалён"))} · ID {e(c["device"][:8])}</option>'
+                   for c in q("SELECT * FROM clients WHERE device NOT LIKE 'ios%' ORDER BY name COLLATE NOCASE")) if waiting else ""
     for p in waiting:
         head = f'<details><summary>ID {e(p["device"][:8])}</summary>'
+        if olds:
+            head += ('<form method="post" action="/admin/move" onsubmit="return confirm(\'Перенести доступ на этот телефон?\')">' + hid("device", p["device"])
+                     + '<label><b>Это уже мой клиент</b> (новая программа или новый телефон)<select name="old" required><option value="">— выбери клиента —</option>'
+                     + olds + "</select></label><button>Перенести</button></form><p><b>Или новый клиент:</b></p>")
         if servers:
             head += ('<form method="post" action="/admin/client">' + hid("device", p["device"]) + inp("name", "Имя клиента") + options(None)
                      + inp("login", "Логин") + inp("password", "Пароль (для VLESS: UUID)") + paid_input("")
@@ -469,6 +476,15 @@ def admin_action(action, f):
           device, f.get("name", ""), int(f["server"]), login, password, paid)
         q("DELETE FROM pending WHERE device=?", device)
         sync(server, login)
+    elif action == "move":
+        old = q("SELECT * FROM clients WHERE device=?", f.get("old", ""))
+        if not old or not q("SELECT 1 FROM pending WHERE device=?", device) or q("SELECT 1 FROM clients WHERE device=?", device):
+            return say(False, "не перенесено: обнови страницу и выбери клиента снова")
+        # меняется только ID: логин, пароль, сервер, оплата и блокировка остаются
+        q("UPDATE clients SET device=? WHERE device=?", device, old[0]["device"])
+        q("DELETE FROM pending WHERE device=?", device)
+        name = old[0]["name"] or old[0]["login"]
+        FLASH.append(f"✅ {name}: доступ перенесён на ID {device[:8]}. Прежний ID {old[0]['device'][:8]} больше не работает")
     elif action == "iphone":
         server, password = server_by_id(int(f["server"])), f.get("password", "").strip()
         if not server or not server["wspath"]:
