@@ -803,7 +803,9 @@ def tg_ask(token, m, owner, renew=False):
                       + (" Такой ID пока не найден." if prefix else ""))
     name = " ".join("".join(x for x in f'{sender.get("first_name", "")} {sender.get("last_name", "")}' if x.isprintable()).split())[:40]
     user = tg_clean("@" + sender["username"]) or "" if sender.get("username") else ""
-    name, device = name or user or str(uid), (clients or waiting)[0]["device"]
+    if not any(x.isalnum() for x in name):  # вместо имени «-», точка или смайлик: по такому не найти
+        name = user.lstrip("@") or f"{name} {prefix}".strip()
+    device = (clients or waiting)[0]["device"]
     known = contact_of(device)
     if not clients or not known:  # чат уже подключённого клиента чужой ID не перепишет
         q("INSERT OR REPLACE INTO contacts(device, tgid, tg, name) VALUES(?,?,?,?)", device, uid, user, name)
