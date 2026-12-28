@@ -150,16 +150,35 @@ private fun PaidChip(paidUntil: String) {
     val left = (deadline - now) / 1000
     val days = left / 86_400
     val clock = String.format(java.util.Locale.US, "%02d:%02d:%02d", left % 86_400 / 3600, left % 3600 / 60, left % 60)
+    val soon = days < 5  // пора продлевать: на счётчике появляется кнопка
+    val context = androidx.compose.ui.platform.LocalContext.current
     val color = if (left <= 0) Failed else if (days < 3) Working else Lime
     val text = if (left <= 0) "Оплата закончилась" else "Осталось " + days + " дн. " + clock
     Row(
         Modifier.clip(CircleShape).background(Color.White.copy(alpha = 0.05f))
-            .border(1.dp, color.copy(alpha = 0.4f), CircleShape).padding(horizontal = 14.dp, vertical = 8.dp),
+            .border(1.dp, color.copy(alpha = 0.4f), CircleShape)
+            .then(if (soon) Modifier.clickable { askRenew(context) } else Modifier)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(Icons.Filled.Timer, null, tint = color, modifier = Modifier.size(16.dp))
         Spacer(Modifier.width(8.dp))
         Text(text, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+        if (soon) {
+            Spacer(Modifier.width(10.dp))
+            Text("Продлить", color = Lime, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+/** Просьба о продлении уходит владельцу через бота: ссылка несёт короткий ID. */
+private fun askRenew(context: android.content.Context) {
+    val link = android.content.Intent(
+        android.content.Intent.ACTION_VIEW,
+        android.net.Uri.parse("https://t.me/ApkFreeternet_bot?start=" + com.payloadtunnel.Graph.session.deviceId.take(8)),
+    )
+    if (runCatching { context.startActivity(link) }.isFailure) {
+        android.widget.Toast.makeText(context, "Не удалось открыть Телеграм", android.widget.Toast.LENGTH_LONG).show()
     }
 }
 """
@@ -1186,5 +1205,79 @@ vless_tls(str(CORE / "security/SecurityGuard.kt"), "На телефоне ест
 vless_tls(str(CORE / "security/SecurityGuard.kt"), "Включён прокси или перехват трафика. Отключите его.",
           "В настройках сети включён прокси. Уберите его в настройках Wi-Fi или точки доступа (APN) и откройте приложение снова.")
 print("OK: block reason")
+
+# экран без доступа: одна кнопка отправляет ID боту в Телеграм, доступ проверяется сам
+gate_kt = UI / "GateScreens.kt"
+edit(gate_kt, r"@Composable\nfun BlockedScreen\(.*?(?=@Composable\nfun ErrorScreen\()", """@Composable
+fun BlockedScreen(deviceId: String, reason: String?, onOpened: () -> Unit) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val code = deviceId.take(8)
+    var answer by remember { mutableStateOf(reason) }
+    val why = answer ?: reason ?: ""
+    val title = when {
+        why.startsWith("Доступ не открыт") -> "Доступ ещё не открыт"
+        why.startsWith("Срок") -> "Срок доступа закончился"
+        else -> "Доступ заблокирован"
+    }
+    // доступ открыли — экран сменится сам, перезапускать приложение не нужно
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        val activity = context as? androidx.activity.ComponentActivity
+        while (true) {
+            kotlinx.coroutines.delay(if (answer == null) 3_000 else 15_000)
+            val visible = activity == null || activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+            if (visible) {
+                // причину называет панель: доступ закончился при включённом VPN — экран её ещё не знает
+                val check = runCatching { Graph.api.register(deviceId) }
+                if (check.isSuccess) onOpened()
+                else (check.exceptionOrNull() as? com.payloadtunnel.net.ApiException)?.let { if (it.code == "banned") answer = it.message }
+            }
+        }
+    }
+    fun copy() {
+        val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("ID", code))
+    }
+    AppBackground {
+        Column(
+            Modifier.fillMaxSize().padding(32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
+        ) {
+            Logo(72)
+            Spacer(Modifier.height(20.dp))
+            Text(title, color = TextPrimary, fontSize = 22.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
+            Spacer(Modifier.height(8.dp))
+            Text("ID $code", color = TextSecondary, fontSize = 16.sp)
+            Spacer(Modifier.height(24.dp))
+            Text(
+                "Нажмите кнопку. Откроется Телеграм, там внизу нажмите «СТАРТ». Больше ничего писать не нужно.",
+                color = TextSecondary, fontSize = 14.sp, textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(16.dp))
+            PrimaryButton(if (title.startsWith("Срок")) "Попросить продлить" else "Отправить ID", onClick = {
+                copy()
+                val link = android.content.Intent(
+                    android.content.Intent.ACTION_VIEW,
+                    android.net.Uri.parse("https://t.me/ApkFreeternet_bot?start=" + code),
+                )
+                if (runCatching { context.startActivity(link) }.isFailure) {
+                    android.widget.Toast.makeText(context, "Телеграм не открылся. ID скопирован, отправьте его сами", android.widget.Toast.LENGTH_LONG).show()
+                }
+            })
+            Spacer(Modifier.height(12.dp))
+            Text(
+                "Скопировать ID", color = Lime, fontSize = 15.sp,
+                modifier = Modifier.clip(RoundedCornerShape(12.dp)).clickable {
+                    copy()
+                    android.widget.Toast.makeText(context, "ID скопирован", android.widget.Toast.LENGTH_SHORT).show()
+                }.padding(horizontal = 16.dp, vertical = 10.dp),
+            )
+        }
+    }
+}
+
+""")
+vless_tls(str(gate_kt), "import androidx.compose.foundation.border\n", "import androidx.compose.foundation.border\nimport androidx.compose.foundation.clickable\n")
+vless_tls(main_kt, "BlockedScreen(Graph.session.deviceId)", "BlockedScreen(Graph.session.deviceId, loadError) { attempt++ }")
+print("OK: send id")
 
 print("OK:", name)

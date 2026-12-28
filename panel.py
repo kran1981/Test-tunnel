@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Панель: серверы, клиенты, выдача конфига приложению."""
 import base64, datetime, getpass, hashlib, hmac, html, io, json, os, re, secrets, shutil, socket, sqlite3, smtplib, ssl, string, subprocess, sys, tarfile, tempfile, threading, time, urllib.error, urllib.request
+import http.client, unicodedata
 from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlencode
@@ -40,9 +41,12 @@ def init():
     q("CREATE TABLE IF NOT EXISTS clients(device TEXT PRIMARY KEY, name TEXT, server INTEGER, login TEXT, password TEXT, blocked INTEGER DEFAULT 0)")
     if "paid" not in [r["name"] for r in q("PRAGMA table_info(clients)")]:
         q("ALTER TABLE clients ADD COLUMN paid TEXT DEFAULT ''")
+    if "tg" not in [r["name"] for r in q("PRAGMA table_info(clients)")]:
+        q("ALTER TABLE clients ADD COLUMN tg TEXT DEFAULT ''")
     if "mgmt" not in [r["name"] for r in q("PRAGMA table_info(servers)")]:
         q("ALTER TABLE servers ADD COLUMN mgmt TEXT DEFAULT ''")
     q("CREATE TABLE IF NOT EXISTS pending(device TEXT PRIMARY KEY, seen REAL)")
+    q("CREATE TABLE IF NOT EXISTS contacts(device TEXT PRIMARY KEY, tgid INTEGER, tg TEXT, name TEXT)")  # кто прислал ID боту
     q("CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)")
     q("CREATE TABLE IF NOT EXISTS news(id INTEGER PRIMARY KEY AUTOINCREMENT, mark TEXT UNIQUE, at REAL)")
 
@@ -75,6 +79,107 @@ def paid_date(value):
 def paid_input(value):
     return f'<label>Оплачен до (включительно; пусто — без срока)<input type="date" name="paid" value="{e(value)}"></label>'
 
+# ---- Телеграм клиента: @имя или телефон ----
+def tg_clean(value):
+    """«@имя» или «+телефон»; пусто — не указан, None — не похоже ни на то, ни на другое."""
+    v = re.sub(r"^(https?://)?(www\.)?(t|telegram)\.me/", "", (value or "").strip(), flags=re.I).split("?")[0].rstrip("/")
+    if not v:
+        return ""
+    if re.fullmatch(r"@?[A-Za-z][A-Za-z0-9_]{3,31}", v):
+        return "@" + v.lstrip("@")
+    phone = re.sub(r"[\s().\u00a0-]", "", v)
+    phone = "+" + phone[2:] if phone.startswith("00") else phone
+    if re.fullmatch(r"\+[1-9][0-9]{7,14}", phone):
+        return phone
+    return None
+
+def tg_login(contact):
+    """Логин для VPS из Телеграма: @Anna_K -> anna_k, +370600... -> tg370600..."""
+    return "tg" + contact[1:] if contact.startswith("+") else contact[1:].lower()
+
+CYR = dict(zip("абвгдеёжзийклмнопрстуфхцчшщъыьэюяіїєґў",
+               "a b v g d e e zh z i y k l m n o p r s t u f h c ch sh sch  y  e yu ya i i e g u".split(" ")))
+
+def name_login(name):
+    """Логин из имени, если Телеграма нет: «Ваня Р» -> vanya_r. Не из чего сделать — пусто."""
+    text = unicodedata.normalize("NFKD", "".join(CYR.get(x, x) for x in name.strip().lower()))
+    text = re.sub(r"[^a-z0-9]+", "_", "".join(x for x in text if not unicodedata.combining(x))).strip("_")
+    if text and not text[0].isalpha():
+        text = "u" + text
+    text = text[:28].rstrip("_")
+    return text + "_vpn" if 0 < len(text) < 3 else text
+
+def device_login(device):
+    """Логин из ID телефона: ac32d733-... -> idac32d733."""
+    return "id" + device[:8].lower() if re.fullmatch(r"[A-Za-z0-9]{8}", device[:8]) else ""
+
+def tg_name(contact):
+    """Имя из открытого профиля t.me; не вышло — @имя или телефон."""
+    if contact.startswith("@"):
+        try:
+            req = urllib.request.Request(os.environ.get("TG_WEB", "https://t.me") + "/" + contact[1:], headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=5) as answer:
+                text = answer.read(300000).decode("utf-8", "replace")
+            found = re.search(r'<meta property="og:title" content="([^"]*)"', text)
+            name = " ".join("".join(x for x in html.unescape(found[1]) if x.isprintable()).split())[:40] if found else ""
+            if name and not name.startswith("Telegram"):
+                return name
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+        return contact[1:]
+    return contact
+
+def free_login(login, auto, create):
+    """Создаёт пользователя; логин из Телеграма занят — пробует с 2, 3... Возвращает (логин, вышло, ответ VPS)."""
+    for n in range(1, 7):
+        name = login if n == 1 else f"{login[:30]}{n}"
+        ok, text = create(name)
+        if ok or not auto or "уже есть на VPS" not in text:
+            break
+    return name, ok, text
+
+def tg_link(value, text=""):
+    if value.startswith("id:"):
+        return "tg://openmessage?user_id=" + value[3:]
+    return "https://t.me/" + value.lstrip("@") + ("?text=" + quote(text, safe="") if text else "")
+
+def tg_button(value, label, text=""):
+    return (f'<p><a href="{e(tg_link(value, text))}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:10px 16px;'
+            f'border-radius:4px;background:#229ED9;color:#fff;text-decoration:none">{e(label)}</a></p>')
+
+def contact_of(device):
+    rows = q("SELECT * FROM contacts WHERE device=?", device)
+    return rows[0] if rows else None
+
+def same_person(who):
+    """ID единственного клиента панели с тем же Телеграмом; нет такого — пусто."""
+    same = q("SELECT c.device FROM clients c LEFT JOIN contacts k ON k.device=c.device WHERE k.tgid=? OR (?<>'' AND lower(c.tg)=lower(?))",
+             who["tgid"], who["tg"], who["tg"])
+    return same[0]["device"] if len(same) == 1 else ""
+
+def tell(note, value, text, device=""):
+    """Сообщение в панели. Клиент писал боту — ему ответит бот, иначе кнопка: открыть чат с готовым текстом."""
+    bad = any("❌" in str(m) for m in FLASH)
+    known = contact_of(device)
+    if known and not bad and os.environ.get("TG_TOKEN"):
+        try:
+            tg(os.environ["TG_TOKEN"], "sendMessage", {"chat_id": known["tgid"], "text": text}, 6)
+            return FLASH.append(note + ". Бот сообщил об этом клиенту")
+        except Exception as err:
+            note += f". Бот не смог написать клиенту ({err})"
+            value = value or f"id:{known['tgid']}"
+    if value and not bad:
+        FLASH.append((note, value, text))
+    else:
+        FLASH.append(note)
+
+def tg_label(value):
+    return "Написать " + ("в Телеграм" if value.startswith("id:") else value)
+
+def flash_html(m):
+    note, more = (m[0], tg_button(m[1], tg_label(m[1]), m[2])) if isinstance(m, tuple) else (m, "")
+    return f'<div style="border:2px solid #888;border-radius:8px;padding:8px;margin:16px 0">{e(note)}{more}</div>'
+
 def status(c):
     text = ""
     if c["paid"]:
@@ -103,8 +208,10 @@ def page():
                 + f'<label>Отпечатки ключа (SHA256:...)<textarea name="hostkey" rows="4">{e(s["hostkey"] or "")}</textarea></label><button>Сохранить</button></form>')
     out = ['<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Панель</title><link rel="manifest" href="/manifest.json"><link rel="icon" sizes="192x192" href="/icon-192.png"><link rel="apple-touch-icon" href="/icon-192.png">',
            '<style>body{font:16px sans-serif;margin:16px;max-width:600px}input,textarea,select{display:block;width:100%;box-sizing:border-box;padding:8px;margin:2px 0 8px}button{padding:10px 16px;margin:4px 0}details{border:1px solid #aaa;border-radius:8px;padding:8px;margin:8px 0}</style>',
-           "".join(f'<p style="border:2px solid #888;border-radius:8px;padding:8px">{e(m)}</p>' for m in FLASH),
-           "<h2>Новые телефоны</h2>"]
+           "".join(flash_html(m) for m in FLASH),
+           '<input id="find" type="search" placeholder="🔍 Найти клиента: имя, ID, Телеграм, логин" autocomplete="off" autocapitalize="off" style="font-size:18px;padding:12px">'
+           '<p id="none" style="display:none">Никого не нашлось</p>',
+           '<div id="top"><h2>Новые телефоны</h2>']
     FLASH.clear()
     waiting = q("SELECT * FROM pending ORDER BY seen DESC")
     if not waiting:
@@ -113,19 +220,30 @@ def page():
     olds = "".join(f'<option value="{e(c["device"])}">{e(c["name"])} · {e(names.get(c["server"], "сервер удалён"))} · ID {e(c["device"][:8])}</option>'
                    for c in q("SELECT * FROM clients WHERE device NOT LIKE 'ios%' ORDER BY name COLLATE NOCASE")) if waiting else ""
     for p in waiting:
-        head = f'<details><summary>ID {e(p["device"][:8])}</summary>'
+        who = contact_of(p["device"])
+        head = f'<details><summary>ID {e(p["device"][:8])}{" — " + e(who["name"]) if who else ""}</summary>'
+        fast = [s for s in servers if s["mgmt"]]
+        if fast:  # одно нажатие: логин, пароль и срок панель сделает сама
+            head += ('<form method="post" action="/admin/client">' + hid("device", p["device"]) + hid("create", "1") + hid("limit", "2")
+                     + f'<label>Имя<input name="name" value="{e(who["name"] if who else "")}" autocomplete="off" onkeydown="if(event.keyCode==13)return false"></label><b>Добавить на сервер:</b><br>'
+                     + "".join(f'<button name="server" value="{s["id"]}" style="margin-right:6px">➕ {e(s["name"])}</button>' for s in fast) + "</form>")
+        mine = ""
+        if who:
+            head += tg_button(who["tg"] or f"id:{who['tgid']}", tg_label(who["tg"] or f"id:{who['tgid']}"))
+            mine = same_person(who)
+        head += "<details><summary>Перенести старого клиента или заполнить вручную</summary>"
         if olds:
             head += ('<form method="post" action="/admin/move" onsubmit="return confirm(\'Перенести доступ на этот телефон?\')">' + hid("device", p["device"])
                      + '<label><b>Это уже мой клиент</b> (новая программа или новый телефон)<select name="old" required><option value="">— выбери клиента —</option>'
-                     + olds + "</select></label><button>Перенести</button></form><p><b>Или новый клиент:</b></p>")
+                     + (olds.replace(f'value="{e(mine)}"', f'value="{e(mine)}" selected') if mine else olds) + "</select></label><button>Перенести</button></form><p><b>Или новый клиент:</b></p>")
         if servers:
-            head += ('<form method="post" action="/admin/client">' + hid("device", p["device"]) + inp("name", "Имя клиента") + options(None)
-                     + inp("login", "Логин") + inp("password", "Пароль (для VLESS: UUID)") + paid_input("")
+            head += ('<form method="post" action="/admin/client">' + hid("device", p["device"]) + inp("tg", "Телеграм: @имя или телефон с + (нет — оставь пустым)", who["tg"] if who else "") + inp("name", "Имя (можно пусто)", who["name"] if who else "") + options(None)
+                     + inp("login", "Логин (пусто — будет ID телефона)") + inp("password", "Пароль (для VLESS: UUID)") + paid_input("")
                      + '<label><input type="checkbox" name="create" value="1" checked style="display:inline;width:auto"> Создать пользователя на VPS (пароль можно не писать, срок по умолчанию 90 дней)</label>'
                      + inp("limit", "Лимит устройств на VPS", 2) + "<button>Добавить клиента</button></form>")
         else:
             head += "<p>Сначала добавь сервер.</p>"
-        out.append(head + button("forget", "Убрать", hid("device", p["device"]), True) + "</details>")
+        out.append(head + "</details>" + button("forget", "Убрать", hid("device", p["device"]), True) + "</details>")
     by_id = {s["id"]: s for s in servers}
     out.append("<h2>Клиенты</h2>")
     in_net = app_online() | ssh_online()
@@ -148,27 +266,32 @@ def page():
                        f'SSH на VPS: {len(ONLINE["users"].get(mgmt, ()))} · клиентов панели в сети: {from_app} из {assigned}<br>'
                        f'Процессор {cpu}% · память {mem}%<br>'
                        f'Трафик: приём {rx / 1000:.1f} · отдача {tx / 1000:.1f} Мбит/с</p>')
-    out.append('<input id="find" type="search" placeholder="Поиск: ID, имя, логин, сервер" autocomplete="off" autocapitalize="off">')
+    out.append("</div>")
     groups = {}  # сервер -> его клиенты; кто в сети, тот выше
     for c in q("SELECT * FROM clients ORDER BY name"):
         groups.setdefault(c["server"] if c["server"] in by_id else 0, []).append(c)
+    chats = {k["device"]: k["tgid"] for k in q("SELECT device, tgid FROM contacts")}
     def client_card(c):
         d = hid("device", c["device"])
         srv = by_id.get(c["server"])
+        chat = c["tg"] or (f"id:{chats[c['device']]}" if c["device"] in chats else "")
         server_name = srv["name"] if srv else "сервер удалён"
         online = c["device"] in in_net
         mark = "🟢 " if online else ""
-        search = " ".join([c["device"], c["name"] or "", c["login"] or "", server_name, "в сети" if online else ""]).lower()
+        search = " ".join([c["device"], c["name"] or "", c["login"] or "", c["tg"] or "", server_name, "в сети" if online else ""]).lower()
         return (f'<details data-s="{e(search)}"><summary>{mark}{e(c["name"])} (ID {e(c["device"][:8])}){e(status(c))}</summary>'
-                   + '<form method="post" action="/admin/client">' + d + inp("name", "Имя клиента", c["name"]) + options(c["server"])
+                   + (tg_button(chat, tg_label(chat)) if chat else "")
+                   + button("extend", "Оплатил: +90 дней", d, True)
+                   + button("block", "Разблокировать" if c["blocked"] else "Заблокировать", d)
+                   + button("delete", "Удалить клиента", d, "Удалить клиента и его логин на VPS? Вернуть нельзя.")
+                   + "<details><summary>Изменить данные</summary>"
+                   + '<form method="post" action="/admin/client">' + d + inp("name", "Имя клиента", c["name"]) + inp("tg", "Телеграм: @имя или телефон с + (нет — оставь пустым)", c["tg"] or "") + options(c["server"])
                    + inp("login", "Логин", c["login"]) + inp("password", "Пароль (для VLESS: UUID)", c["password"]) + paid_input(c["paid"] or "") + "<button>Сохранить</button></form>"
                    + ("<p>⚠️ VPS не отключит этого клиента: впиши его логин из ASV2.</p>" if xmanaged(srv) and not c["login"] else "")
                    + (f'<label>Ссылка VLESS<textarea rows="6" readonly onclick="this.select()">{e(vless_link(c, srv))}</textarea></label>'
                       '<button type="button" class="copy">Копировать</button>'
                       if srv and srv["wspath"] else "")
-                   + button("extend", "Оплатил: +90 дней", d, True)
-                   + button("block", "Разблокировать" if c["blocked"] else "Заблокировать", d)
-                   + button("delete", "Удалить клиента", d, "Удалить клиента и его логин на VPS? Вернуть нельзя.") + "</details>")
+                   + "</details></details>")
     for sid in [s["id"] for s in servers] + [0]:
         group = groups.get(sid)
         if not group:
@@ -185,9 +308,11 @@ def page():
                "G.forEach(function(g){g.firstElementChild.onclick=function(){if(find.value.trim())return;"
                "var k=g.dataset.g;mem=mem.filter(function(x){return x!==k});if(!g.open)mem.push(k);"
                "try{sessionStorage.setItem('open',JSON.stringify(mem))}catch(x){}}});"
-               "find.oninput=function(){var t=find.value.trim().toLowerCase();G.forEach(function(g){var n=0;"
-               "g.querySelectorAll('details[data-s]').forEach(function(x){var ok=x.dataset.s.indexOf(t)>=0;x.style.display=ok?'':'none';if(ok)n++});"
-               "g.style.display=n?'':'none';if(t)g.open=n>0});if(!t)own()}})()</script>")
+               "find.oninput=function(){var t=find.value.trim().toLowerCase(),all=0,one=null;"
+               "document.getElementById('top').style.display=t?'none':'';G.forEach(function(g){var n=0;"
+               "g.querySelectorAll('details[data-s]').forEach(function(x){var ok=x.dataset.s.indexOf(t)>=0;x.style.display=ok?'':'none';if(ok){n++;all++;one=x}});"
+               "g.style.display=n?'':'none';if(t)g.open=n>0});if(t&&all==1)one.open=true;"
+               "document.getElementById('none').style.display=t&&!all?'':'none';if(!t)own()}})()</script>")
     out.append("<script>document.querySelectorAll('textarea[data-sub]').forEach(function(x){x.value=location.origin+x.dataset.sub})</script>")
     out.append("<script>document.querySelectorAll('button.copy').forEach(function(b){b.onclick=function(){"
                "var t=b.previousElementSibling.querySelector('textarea');t.select();"
@@ -197,9 +322,9 @@ def page():
     vless = [s for s in servers if s["wspath"]]
     if vless:
         out.append('<details><summary>+ Добавить iPhone-клиента (VLESS)</summary><form method="post" action="/admin/iphone">'
-                   + inp("name", "Имя клиента") + '<label>Сервер<select name="server">'
+                   + inp("tg", "Телеграм: @имя или телефон с + (нет — оставь пустым)") + inp("name", "Имя (если есть @имя, можно пусто)") + '<label>Сервер<select name="server">'
                    + "".join(f'<option value="{s["id"]}">{e(s["name"])}</option>' for s in vless)
-                   + "</select></label>" + inp("login", "Логин в ASV2") + inp("password", "UUID (для нового можно пусто)") + paid_input("")
+                   + "</select></label>" + inp("login", "Логин в ASV2 (пусто — сделаю сам)") + inp("password", "UUID (для нового можно пусто)") + paid_input("")
                    + '<label><input type="checkbox" name="create" value="1" checked style="display:inline;width:auto"> Создать пользователя на VPS (если уже есть, сними)</label>'
                    + "<button>Добавить</button></form></details>")
     out.append("<h2>Серверы</h2>")
@@ -342,6 +467,9 @@ def sync(server, login, recreate=False):
     if all(dates):  # на VPS дата отключения — на день позже оплаченной
         off = datetime.date.fromisoformat(max(dates)) + datetime.timedelta(days=1)
         ok, text = vps(server, "expire", login, off.isoformat())
+        if not ok and recreate and "нет на VPS" in text and re.fullmatch(r"[A-Za-z0-9]{4,64}", active[0]["password"] or ""):
+            # за время перерыва логин с VPS удалили: создаём заново с тем же паролем
+            return say(*vps(server, "add", login, str((off - today()).days), "2", stdin=active[0]["password"] + "\n"))
         if not ok:
             return say(ok, text)
     say(*vps(server, "unlock", login))
@@ -415,26 +543,31 @@ def delete_client(c):
     else:
         note = f"{name} удалён только из панели" + (f". Логин {login} на VPS удали в ASV2" if login else "")
     q("DELETE FROM clients WHERE device=?", c["device"])
+    q("DELETE FROM contacts WHERE device=?", c["device"])
     FLASH.append("✅ " + note)
 
 def new_password():
     return "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(10))
 
-def create_vless(server, login, uuid, paid):
-    """Создаёт VLESS-пользователя на VPS, возвращает его UUID или пустую строку."""
+def create_vless(server, login, uuid, paid, auto=False):
+    """Создаёт VLESS-пользователя на VPS, возвращает (логин, UUID); UUID пустой — не вышло."""
     if not LOGIN_RE.fullmatch(login):
         say(False, "логин: латинские буквы и цифры, от 3 знаков")
-        return ""
+        return login, ""
     days = (datetime.date.fromisoformat(paid) - today()).days + 1
     if not 1 <= days <= 3660:
         say(False, "проверь дату «Оплачен до»")
-        return ""
-    ok, text = vps(server, "xadd", login, str(days), stdin=uuid.strip() + "\n")
+        return login, ""
+    login, ok, text = free_login(login, auto, lambda x: vps(server, "xadd", x, str(days), stdin=uuid.strip() + "\n"))
     if ok and text.startswith("uuid "):
         say(True, "создан " + login)
-        return text.split()[1]
+        return login, text.split()[1]
     say(False, text)
-    return ""
+    return login, ""
+
+TG_BAD = "❌ Телеграм не сохранён: нужно @имя латинскими буквами или телефон с + и кодом страны"
+
+ACTION = threading.Lock()  # кнопки панели и бота работают по очереди
 
 def admin_action(action, f):
     device = f.get("device", "")
@@ -447,10 +580,22 @@ def admin_action(action, f):
     elif action == "client":
         server = server_by_id(int(f["server"]))
         login, password, paid = f.get("login", "").strip(), f.get("password", ""), paid_date(f.get("paid"))
-        is_new = not q("SELECT 1 FROM clients WHERE device=?", device)
+        before = q("SELECT tg FROM clients WHERE device=?", device)
+        is_new = not before
+        contact = tg_clean(f["tg"]) if "tg" in f else None
+        making = is_new and f.get("create") and (managed(server) or xmanaged(server))
+        typed = f.get("name", "").strip()
+        if is_new and not (f.get("tg") or "").strip() and contact_of(device):
+            contact = contact_of(device)["tg"]
+        ready = device_login(device) or (tg_login(contact) if contact else name_login(typed))
+        auto = bool(making and not login and ready)
+        if auto:
+            login = ready
+        elif making and not login:
+            return FLASH.append(TG_BAD if contact is None and "tg" in f else "❌ Впиши Телеграм или имя клиента")
         if is_new and f.get("create") and xmanaged(server):
             paid = paid or (today() + datetime.timedelta(days=90)).isoformat()
-            password = create_vless(server, login, password, paid)
+            login, password = create_vless(server, login, password, paid, auto)
             if not password:
                 return
         elif is_new and f.get("create") and managed(server):
@@ -467,21 +612,35 @@ def admin_action(action, f):
                 limit = max(1, min(int(f.get("limit") or 2), 100))
             except ValueError:
                 limit = 2
-            ok, text = vps(server, "add", login, str(days), str(limit), stdin=password + "\n")
+            login, ok, text = free_login(login, auto, lambda x: vps(server, "add", x, str(days), str(limit), stdin=password + "\n"))
             say(ok, text)
             if not ok:
                 return
-        q("INSERT INTO clients(device,name,server,login,password,paid) VALUES(?,?,?,?,?,?) ON CONFLICT(device) DO UPDATE SET "
-          "name=excluded.name,server=excluded.server,login=excluded.login,password=excluded.password,paid=excluded.paid",
-          device, f.get("name", ""), int(f["server"]), login, password, paid)
+        if contact is None:
+            contact = (before[0]["tg"] or "") if before else ""
+            if "tg" in f:
+                FLASH.append(TG_BAD)
+        name = f.get("name", "").strip() or (contact_of(device)["name"] if contact_of(device) else tg_name(contact) if contact else login)
+        q("INSERT INTO clients(device,name,server,login,password,paid,tg) VALUES(?,?,?,?,?,?,?) ON CONFLICT(device) DO UPDATE SET "
+          "tg=excluded.tg,name=excluded.name,server=excluded.server,login=excluded.login,password=excluded.password,paid=excluded.paid",
+          device, name, int(f["server"]), login, password, paid, contact)
         q("DELETE FROM pending WHERE device=?", device)
         sync(server, login)
+        if is_new:
+            until = f" до {datetime.date.fromisoformat(paid):%d.%m.%Y}" if paid else ""
+            tell(f"✅ {name}: добавлен{until}" + (f", логин {login}" if login else " без логина: впиши его в карточке"), contact,
+                 f"Готово, доступ открыт{until}. Откройте приложение FREETERNET и нажмите кнопку подключения.", device)
     elif action == "move":
         old = q("SELECT * FROM clients WHERE device=?", f.get("old", ""))
         if not old or not q("SELECT 1 FROM pending WHERE device=?", device) or q("SELECT 1 FROM clients WHERE device=?", device):
             return say(False, "не перенесено: обнови страницу и выбери клиента снова")
         # меняется только ID: логин, пароль, сервер, оплата и блокировка остаются
         q("UPDATE clients SET device=? WHERE device=?", device, old[0]["device"])
+        q("INSERT OR IGNORE INTO contacts SELECT ?, tgid, tg, name FROM contacts WHERE device=?", device, old[0]["device"])
+        q("DELETE FROM contacts WHERE device=?", old[0]["device"])
+        fresh = contact_of(device)
+        if fresh and fresh["tg"] and not old[0]["tg"]:
+            q("UPDATE clients SET tg=? WHERE device=?", fresh["tg"], device)
         q("DELETE FROM pending WHERE device=?", device)
         name = old[0]["name"] or old[0]["login"]
         FLASH.append(f"✅ {name}: доступ перенесён на ID {device[:8]}. Прежний ID {old[0]['device'][:8]} больше не работает")
@@ -493,17 +652,26 @@ def admin_action(action, f):
         create = bool(f.get("create")) and xmanaged(server)
         if (password or not create) and not re.fullmatch(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", password):
             return FLASH.append("❌ Это не UUID: скопируй его из ASV2 целиком")
-        name = f.get("name", "").strip() or "iPhone"
+        contact = tg_clean(f.get("tg"))
+        typed = f.get("name", "").strip()
+        auto = bool(create and not login and (contact or name_login(typed)))
+        if auto:
+            login = tg_login(contact) if contact else name_login(typed)
+        elif create and not login:
+            return FLASH.append(TG_BAD if contact is None else "❌ Впиши Телеграм или имя клиента")
+        name = f.get("name", "").strip() or (tg_name(contact) if contact else "iPhone")
         if create:
             paid = paid or (today() + datetime.timedelta(days=90)).isoformat()
-            password = create_vless(server, login, password, paid)
+            login, password = create_vless(server, login, password, paid, auto)
             if not password:
                 return
-        q("INSERT INTO clients(device,name,server,login,password,paid) VALUES(?,?,?,?,?,?)",
-          "ios" + secrets.token_hex(7), name, int(f["server"]), login, password, paid)
+        if contact is None:
+            FLASH.append(TG_BAD)
+        q("INSERT INTO clients(device,name,server,login,password,paid,tg) VALUES(?,?,?,?,?,?,?)",
+          "ios" + secrets.token_hex(7), name, int(f["server"]), login, password, paid, contact or "")
         if not create:
             sync(server, login)
-        FLASH.append(f"✅ Добавлен {name}. Открой его в списке клиентов: там ссылка для iPhone.")
+        FLASH.append(f"✅ Добавлен {name}, логин {login or "не указан"}. Открой его в списке клиентов: там ссылка для iPhone.")
     elif action == "extend":
         for c in q("SELECT * FROM clients WHERE device=?", device):
             start = today()
@@ -511,6 +679,9 @@ def admin_action(action, f):
                 start = datetime.date.fromisoformat(c["paid"])
             q("UPDATE clients SET paid=?, blocked=0 WHERE device=?", (start + datetime.timedelta(days=90)).isoformat(), device)
             sync(server_by_id(c["server"]), c["login"], True)
+            until = q("SELECT paid FROM clients WHERE device=?", device)[0]["paid"]
+            until = f"{datetime.date.fromisoformat(until):%d.%m.%Y}"
+            tell(f"✅ {c['name'] or c['login']}: продлён до {until}", c["tg"], f"Оплата получена, спасибо! Доступ продлён до {until}.", device)
     elif action == "block":
         q("UPDATE clients SET blocked=1-blocked WHERE device=?", device)
         for c in q("SELECT * FROM clients WHERE device=?", device):
@@ -528,6 +699,8 @@ def admin_action(action, f):
             delete_client(c)
     elif action == "forget":
         q("DELETE FROM pending WHERE device=?", device)
+        if not q("SELECT 1 FROM clients WHERE device=?", device):
+            q("DELETE FROM contacts WHERE device=?", device)
     elif action == "delserver":
         q("DELETE FROM servers WHERE id=?", int(f["id"]))
     elif action == "payload" and f.get("payload", "").strip():
@@ -571,6 +744,220 @@ def tg_mark(update, chat, owner, anonymous):
             return ""
     return f'{chat}:g{m["media_group_id"]}' if m.get("media_group_id") else f'{chat}:{m["message_id"]}'
 
+TOLD = {}  # (Телеграм ID, ID телефона) -> когда об этом сообщили владельцу
+TOLD_HOUR = 30  # больше стольких сообщений в час бот владельцу не шлёт
+
+ASKED = {}  # Телеграм ID -> когда писал боту: не больше 5 ответов за 10 минут
+
+def days_left(c):
+    """Сколько дней осталось: 0 — сегодня последний, меньше нуля — срок истёк, None — без срока."""
+    return (datetime.date.fromisoformat(c["paid"]) - today()).days if c["paid"] else None
+
+def tg_ask(token, m, owner, renew=False):
+    """Клиент нажал в приложении «Отправить ID»: бот запоминает его чат и сообщает владельцу."""
+    sender, now = m.get("from") or {}, time.time()
+    uid = sender.get("id")
+    if m.get("chat", {}).get("type") != "private" or not uid or sender.get("is_bot"):
+        return
+    code = re.fullmatch(r"(?:/start(?:@\w+)?\s*)?(?:ID\s*)?([0-9a-f]{8})?", (m.get("text") or "").strip(), re.I)
+    if not code:
+        return
+    recent = [t for t in ASKED.get(uid, []) if now - t < 600]
+    if len(recent) >= 5:
+        return
+    if len(ASKED) > 2000:
+        ASKED.clear()
+    ASKED[uid] = recent + [now]
+    def answer(text, buttons=None):
+        tg(token, "sendMessage", {"chat_id": uid, "text": text, **({"reply_markup": buttons} if buttons else {})})
+    prefix = (code[1] or "").lower()
+    clients = q("SELECT * FROM clients WHERE lower(substr(device,1,8))=?", prefix) if prefix else []
+    waiting = q("SELECT device FROM pending WHERE lower(substr(device,1,8))=?", prefix) if prefix else []
+    if len(clients) + len(waiting) != 1:
+        return answer("Откройте приложение FREETERNET при включённом интернете и нажмите там кнопку «Отправить ID»."
+                      " Если приложение уже работает, пришлите сюда ID из его меню ☰."
+                      + (" Такой ID пока не найден." if prefix else ""))
+    name = " ".join("".join(x for x in f'{sender.get("first_name", "")} {sender.get("last_name", "")}' if x.isprintable()).split())[:40]
+    user = tg_clean("@" + sender["username"]) or "" if sender.get("username") else ""
+    name, device = name or user or str(uid), (clients or waiting)[0]["device"]
+    known = contact_of(device)
+    if not clients or not known:  # чат уже подключённого клиента чужой ID не перепишет
+        q("INSERT OR REPLACE INTO contacts(device, tgid, tg, name) VALUES(?,?,?,?)", device, uid, user, name)
+    if clients and user and not clients[0]["tg"] and not known:
+        q("UPDATE clients SET tg=? WHERE device=?", user, device)
+    if clients:
+        left = days_left(clients[0])
+        if not renew and not clients[0]["blocked"] and (left is None or left > 5):  # срок ещё есть, владельца не беспокоим
+            if known and known["tgid"] != uid:
+                return answer("Этот ID уже привязан к другому Телеграму. Напишите владельцу.")
+            until = f" до {datetime.date.fromisoformat(clients[0]['paid']):%d.%m.%Y}" if left is not None else ""
+            return answer(f"Всё в порядке, доступ открыт{until}.", keys([("💳 Хочу продлить", "r:" + prefix)]))
+        title = "💳 Клиент хочет продлить" if renew or (left is not None and left <= 5 and not clients[0]["blocked"]) else "🔁 Клиент пишет из приложения"
+    else:
+        title = "📱 Новый телефон ждёт подключения"
+    sent = True
+    for k in [k for k, t in TOLD.items() if now - t > 3600]:
+        del TOLD[k]
+    repeat, full = (uid, device) in TOLD, len(TOLD) >= TOLD_HOUR
+    if owner and not repeat and not full:
+        TOLD[(uid, device)] = now
+        if len(TOLD) == TOLD_HOUR:
+            title = "⚠️ Много запросов: ещё час бот молчит, новые телефоны смотри в панели\n" + title
+        try:
+            text, buttons = bot_client(clients[0], title) if clients else bot_phone(device, title)
+            tg(token, "sendMessage", {"chat_id": owner, "parse_mode": "HTML", "link_preview_options": {"is_disabled": True}, "text": text, "reply_markup": buttons})
+        except Exception:
+            sent = False
+    answer(("Спасибо, запрос отправлен. Вам напишут об оплате, а когда доступ продлят, я сообщу сюда." if clients else
+            "Спасибо, ID получен. Когда доступ откроют, я напишу сюда.") if sent and owner else
+           "ID записан, но сообщение владельцу не ушло. Напишите ему сами.")
+
+OWNER_KEYS = {"keyboard": [[{"text": "📱 Новые телефоны"}, {"text": "⏰ Кому продлевать"}]], "resize_keyboard": True, "is_persistent": True}
+
+def keys(*rows):
+    return {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row] for row in rows if row]}
+
+def by_code(table, code):
+    rows = q(f"SELECT * FROM {table} WHERE lower(substr(device,1,8))=?", code.lower())
+    return rows[0] if len(rows) == 1 else None
+
+def bot_client(c, note=""):
+    """Карточка клиента для бота: текст и кнопки."""
+    server, known, code = server_by_id(c["server"]), contact_of(c["device"]), c["device"][:8]
+    name = e(c["name"] or c["login"] or code)
+    if known:
+        name = f'<a href="tg://user?id={known["tgid"]}">{name}</a>'
+    text = (note + "\n\n" if note else "") + (f'👤 <b>{name}</b>{e(status(c))}{" · 🟢 в сети" if c["device"] in app_online() | ssh_online() else ""}\n'
+            f'Сервер: {e(server["name"] if server else "удалён")} · логин: <code>{e(c["login"] or "нет")}</code>\nID <code>{e(code)}</code>' + (f'\n{e(c["tg"])}' if c["tg"] else ""))
+    return text, keys([("✅ Оплатил: +90 дней", "e:" + code)],
+                      [("🔓 Разблокировать" if c["blocked"] else "🔒 Заблокировать", f"b:{code}:{1 - c['blocked']}"), ("🗑 Удалить", "d:" + code)])
+
+def bot_phone(device, title="📱 Новый телефон"):
+    """Новый телефон для бота: кнопка на каждый сервер."""
+    who, code = contact_of(device), device[:8]
+    text = title + (f'\n<a href="tg://user?id={who["tgid"]}">{e(who["name"])}</a>{" " + e(who["tg"]) if who["tg"] else ""}' if who else "") + f"\nID <code>{e(code)}</code>"
+    add = [("➕ " + s["name"][:30], f"a:{code}:{s['id']}") for s in q("SELECT * FROM servers WHERE mgmt<>'' ORDER BY id")]
+    rows = [add[i:i + 2] for i in range(0, len(add), 2)]
+    old = q("SELECT * FROM clients WHERE device=?", same_person(who)) if who else []
+    if old:
+        text += f"\n\nС этого Телеграма уже есть клиент «{e(old[0]['name'] or old[0]['login'])}»{e(status(old[0]))}. Сменил телефон или программу? Перенеси его."
+        rows.insert(0, [("🔁 Перенести его сюда", f"m:{code}:{old[0]['device'][:8]}")])
+    return text + ("\n\nДобавить на сервер:" if add else ""), keys(*rows, [("Убрать", "f:" + code)])
+
+def bot_do(action, form):
+    """Действие панели; сообщения о нём возвращаются текстом, а не на страницу."""
+    with ACTION:
+        kept = FLASH[:]
+        FLASH.clear()
+        try:
+            admin_action(action, form)
+            return "\n".join(e(m[0] if isinstance(m, tuple) else m) for m in FLASH)
+        finally:
+            FLASH[:] = kept
+
+def bot_button(data):
+    """Нажата кнопка в чате владельца: что показать вместо сообщения."""
+    act, code, extra = (data.split(":") + ["", ""])[:3]
+    if act in ("a", "m", "f", "p"):
+        p = by_code("pending", code)
+        c = by_code("clients", code)
+        if not p:
+            return bot_client(c, "Уже подключён") if c else ("Этого телефона больше нет в списке новых", None)
+        if act == "p":
+            return bot_phone(p["device"])
+        if act == "f":
+            bot_do("forget", {"device": p["device"]})
+            return f"ID <code>{e(code)}</code> убран", None
+        if act == "a":
+            note = bot_do("client", {"device": p["device"], "server": extra, "create": "1", "limit": "2"})
+        else:
+            old = by_code("clients", extra)
+            note = bot_do("move", {"device": p["device"], "old": old["device"]}) if old else "❌ Клиент не найден"
+        c = q("SELECT * FROM clients WHERE device=?", p["device"])
+        if c:
+            return bot_client(c[0], note)
+        text, buttons = bot_phone(p["device"])
+        return (note or "❌ Не получилось") + "\n\n" + text, buttons
+    c = by_code("clients", code)
+    if not c:
+        return "Этого клиента в панели уже нет", None
+    form, name = {"device": c["device"]}, e(c["name"] or c["login"] or code)
+    if act == "e":
+        start = max(c["paid"] or "", today().isoformat())
+        until = datetime.date.fromisoformat(start) + datetime.timedelta(days=90)
+        return f"Продлить «{name}» до {until:%d.%m.%Y}?", keys([("✅ Да, продлить", f"E:{code}:{c['paid'] or '-'}"), ("Нет", "c:" + code)])
+    if act == "E":  # второе нажатие той же кнопки срок не добавит: дата уже другая
+        return bot_client(c, "Уже продлён") if extra != (c["paid"] or "-") else bot_after(c, bot_do("extend", form))
+    if act == "b":
+        return bot_after(c, bot_do("block", form) if str(c["blocked"]) != extra else "")
+    if act == "d":
+        return f"Удалить «{name}» и его логин на VPS? Вернуть нельзя.", keys([("🗑 Да, удалить", "D:" + code), ("Нет", "c:" + code)])
+    if act == "D":
+        return bot_after(c, bot_do("delete", form))
+    return bot_client(c)
+
+def bot_after(c, note):
+    fresh = q("SELECT * FROM clients WHERE device=?", c["device"])
+    return bot_client(fresh[0], note) if fresh else (note, None)
+
+def bot_text(text):
+    """Владелец написал боту: кнопки меню или поиск клиента."""
+    find = text.strip().lower()
+    if find == "📱 новые телефоны":
+        rows = q("SELECT * FROM pending ORDER BY seen DESC LIMIT 30")
+        names = {k["device"]: k["name"] for k in q("SELECT * FROM contacts")}
+        return ("Новые телефоны:" if rows else "Новых телефонов нет"), keys(
+            *[[(p["device"][:8] + (" · " + names[p["device"]] if p["device"] in names else ""), "p:" + p["device"][:8])] for p in rows])
+    if find == "⏰ кому продлевать":
+        soon = (today() + datetime.timedelta(days=5)).isoformat()
+        rows = q("SELECT * FROM clients WHERE COALESCE(paid,'')<>'' AND paid<=? ORDER BY paid DESC", soon)
+        note = f"Срок закончился или осталось не больше 5 дней: {len(rows)}" if rows else "Все оплачены больше чем на 5 дней"
+    elif find.startswith("/") or not find:
+        return "Напиши имя, @имя, логин или ID клиента, и я его найду.", OWNER_KEYS
+    else:
+        rows = [c for c in q("SELECT * FROM clients ORDER BY name") if any(find in str(c[k] or "").lower() for k in ("name", "tg", "login", "device"))]
+        phones = [p for p in q("SELECT * FROM pending") if p["device"].lower().startswith(find)] if not rows else []
+        if len(rows) == 1:
+            return bot_client(rows[0])
+        if len(phones) == 1:
+            return bot_phone(phones[0]["device"])
+        note = f"Нашлось: {len(rows)}" if rows else "Никого не нашлось. Попробуй часть имени, логин или ID."
+    if len(rows) > 30:
+        note += ". Показаны первые 30, остальные найди по имени"
+    return note, keys(*[[((c["name"] or c["login"] or c["device"][:8])[:30] + (f" · до {datetime.date.fromisoformat(c['paid']):%d.%m.%Y}" if c["paid"] else ""), "c:" + c["device"][:8])] for c in rows[:30]])
+
+def bot_owner(token, update, owner):
+    """Сообщение или кнопка владельца в личном чате с ботом. True — обработано."""
+    press = update.get("callback_query")
+    m = (press or {}).get("message") if press else update.get("message")
+    if press:
+        if not owner or press["from"]["id"] != owner or not m or m["chat"]["id"] != owner:
+            return True
+        try:
+            tg(token, "answerCallbackQuery", {"callback_query_id": press["id"], "text": "Делаю…"}, 6)
+        except Exception:
+            pass
+    elif not owner or not m or m["chat"]["id"] != owner or m.get("from", {}).get("id") != owner:
+        return False
+    elif not m.get("text") or re.fullmatch(r"/start(@\w+)?\s+[0-9a-f]{8}", m["text"].strip(), re.I):
+        return False
+    try:
+        text, buttons = bot_button(press.get("data") or "") if press else bot_text(m["text"])
+    except Exception as err:
+        text, buttons = f"❌ Не получилось: {e(type(err).__name__)}. Проверь в панели", None
+    message = {"chat_id": owner, "text": text[:4000], "parse_mode": "HTML", "link_preview_options": {"is_disabled": True}}
+    if buttons:
+        message["reply_markup"] = buttons
+    if press:
+        try:
+            tg(token, "editMessageText", {**message, "message_id": m["message_id"]})
+            return True
+        except RuntimeError as err:  # старое сообщение бот менять не может — пришлёт новое
+            if "not modified" in str(err):
+                return True
+    tg(token, "sendMessage", message)
+    return True
+
 def watch_telegram():
     token, chat = os.environ["TG_TOKEN"], int(os.environ["TG_CHAT"])
     offset, checked, owner, anonymous = 0, 0, None, False
@@ -588,6 +975,21 @@ def watch_telegram():
                     else:
                         tg(token, "sendMessage", {"chat_id": owner, "text": "Копия не настроена. На сервере панели: python3 /opt/panel/panel.py backup"})
                     continue
+                if u.get("callback_query") or private.get("chat", {}).get("type") == "private":
+                    offset = u["update_id"] + 1
+                    try:
+                        press = u.get("callback_query") or {}
+                        if (press.get("data") or "").startswith("r:"):  # клиент нажал «Хочу продлить»
+                            try:
+                                tg(token, "answerCallbackQuery", {"callback_query_id": press["id"]}, 6)
+                            except Exception:  # кнопка нажата давно: запрос всё равно принимаем
+                                pass
+                            tg_ask(token, {"chat": {"type": "private"}, "from": press["from"], "text": press["data"][2:]}, owner, True)
+                        elif not bot_owner(token, u, owner):
+                            tg_ask(token, private, owner)
+                    except Exception:  # клиент закрыл бота или нет связи: остальные сообщения важнее
+                        pass
+                    continue
                 mark = tg_mark(u, chat, owner, anonymous)
                 if mark:
                     q("INSERT OR IGNORE INTO news(mark, at) VALUES(?,?)", mark, time.time())
@@ -598,7 +1000,7 @@ def watch_telegram():
             time.sleep(15)
 
 def tg_updates(token, offset, wait=50):
-    return tg(token, "getUpdates", {"offset": offset, "timeout": wait, "allowed_updates": ["message", "channel_post"]}, wait + 20)
+    return tg(token, "getUpdates", {"offset": offset, "timeout": wait, "allowed_updates": ["message", "channel_post", "callback_query"]}, wait + 20)
 
 def news(after):
     last = q("SELECT COALESCE(MAX(id), 0) n FROM news")[0]["n"]
@@ -791,8 +1193,11 @@ class H(BaseHTTPRequestHandler):
         if rows and not rows[0]["blocked"] and not expired(rows[0]):
             return rows[0]
         if not rows and q("SELECT COUNT(*) n FROM pending")[0]["n"] < 200:
-            q("INSERT OR IGNORE INTO pending VALUES(?,?)", device, time.time())
-        self.deny("Доступ не открыт. ID " + device[:8])
+            q("INSERT OR IGNORE INTO pending(device, seen) VALUES(?,?)", device, time.time())
+        if rows:
+            self.deny("Доступ заблокирован" if rows[0]["blocked"] else "Срок доступа закончился")
+        else:
+            self.deny("Доступ не открыт. ID " + device[:8])
         return None
 
     def do_GET(self):
@@ -859,7 +1264,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send(403, b"bad origin", "text/plain")
             form = {k: v[0] for k, v in parse_qs(data.decode(), keep_blank_values=True).items()}
             try:
-                admin_action(self.path[7:], form)
+                with ACTION:
+                    admin_action(self.path[7:], form)
             except (ValueError, KeyError):
                 return self.send(400, "Проверь поля".encode(), "text/plain")
             return self.send(303, extra=[("Location", "/admin")])
