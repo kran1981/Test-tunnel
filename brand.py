@@ -1135,7 +1135,14 @@ vless_tls(ui + "MainActivity.kt",
         if (isFinishing || isDestroyed || updateDialog?.isShowing == true) return
         updateDialog = android.app.AlertDialog.Builder(this)
             .setTitle("Вышла новая версия")
-            .setMessage("Файл скачается в браузере. Когда он загрузится, откройте его и нажмите «Обновить».")
+            .setMessage(
+                "1. Нажмите «Скачать».\n\n" +
+                    "2. Подождите, пока файл загрузится, и нажмите «Открыть».\n" +
+                    "Не видно «Открыть»? Проведите пальцем сверху вниз и нажмите на загруженный файл.\n\n" +
+                    "3. Нажмите «Обновить».\n\n" +
+                    "Если телефон спросит разрешение на установку, включите его и вернитесь назад. " +
+                    "Старую программу не удаляйте.",
+            )
             .setPositiveButton("Скачать") { _, _ ->
                 val link = "https://github.com/kran1981/Test-tunnel/releases/download/v1.0.$version/Freeternet-v1.0.$version.apk"
                 val opened = runCatching {
