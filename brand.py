@@ -474,6 +474,82 @@ vless_tls(home_kt, "        if (announcement.isNotBlank()) {\n", "        Holida
 vless_tls(home_kt, "    }\n}\n\n@Composable\nprivate fun MiniStat(", "        HolidayHat()\n    }\n}\n\n@Composable\nprivate fun MiniStat(")
 print("OK: new year")
 
+# вверху справа кнопка «Обновить по Wi-Fi»: новые настройки серверов и новая версия приложения
+app_kt = "app/src/main/java/com/payloadtunnel/App.kt"
+vless_tls(app_kt, "                configs.refresh(api, id)\n", "                configs.refresh(api, id)\n                configsFresh = true\n")
+vless_tls(app_kt, "    suspend fun refresh(): String? {\n", "    suspend fun refresh(): String? {\n        configsFresh = false\n")
+vless_tls(app_kt, "    /** Registers this device (gets/keeps its time) and loads configs.",
+          "    /** Последнее обновление правда получило настройки, а не оставило сохранённые. */\n"
+          "    @Volatile var configsFresh = false\n\n"
+          "    /** Registers this device (gets/keeps its time) and loads configs.")
+vless_tls(ui + "MainActivity.kt", "scope.launch { done(Graph.refresh()) }",
+          "scope.launch { done(Graph.refresh()); updateCheckedAt = 0L; checkUpdate() }")
+with open(home_kt, encoding="utf-8") as f:
+    text = f.read()
+start = text.index('            val spin = rememberInfiniteTransition(label = "r")')
+end = text.index("        HolidayBanner()\n")
+text = text[:start] + """            Box(Modifier.width(88.dp), contentAlignment = Alignment.CenterEnd) {
+                WifiUpdateButton(refreshing) {
+                    if (refreshing) return@WifiUpdateButton
+                    if (!onWifi(context)) {
+                        Toast.makeText(context, "Подключитесь к Wi-Fi и нажмите снова", Toast.LENGTH_LONG).show()
+                        return@WifiUpdateButton
+                    }
+                    refreshing = true
+                    val before = selected?.copy(paidUntil = "")
+                    onRefresh { err ->
+                        refreshing = false
+                        val after = Graph.configs.selected()?.copy(paidUntil = "")
+                        val message = when {
+                            err != null -> err
+                            !Graph.configsFresh -> "Панель не ответила. Попробуйте ещё раз"
+                            active && before != after -> "Настройки обновлены. Отключите и снова включите VPN"
+                            else -> "Настройки обновлены"
+                        }
+                        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+
+""" + text[end:]
+menu = '            CircleIconButton(Icons.Outlined.Menu, "Account", onOpenAccount)\n'
+assert text.count(menu) == 1
+text = text.replace(menu, "            Box(Modifier.width(88.dp)) {\n    " + menu + "            }\n")
+text += """
+/** Телефон подключён к Wi-Fi (сам VPN за Wi-Fi не считается). */
+private fun onWifi(context: android.content.Context): Boolean {
+    val manager = context.getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+    @Suppress("DEPRECATION")
+    return manager.allNetworks.any { network ->
+        val c = manager.getNetworkCapabilities(network)
+        c != null && c.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) &&
+            c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+    }
+}
+
+@Composable
+private fun WifiUpdateButton(busy: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(22.dp)
+    Row(
+        Modifier.height(44.dp).clip(shape).background(Color.White.copy(alpha = 0.04f))
+            .border(1.dp, Color.White.copy(alpha = 0.14f), shape)
+            .clickable { onClick() }.padding(horizontal = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Outlined.Wifi, null, tint = Lime, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(4.dp))
+        Text(
+            if (busy) "Обновляю\\nждите…" else "Обновить\\nпо Wi-Fi",
+            color = TextPrimary, fontSize = 10.sp, letterSpacing = 0.sp, lineHeight = 12.sp, maxLines = 2, softWrap = false,
+        )
+    }
+}
+"""
+with open(home_kt, "w", encoding="utf-8") as f:
+    f.write(text)
+print("OK: wifi update")
+
 # нижнее меню: кнопка группы в Телеграме
 nav_kt = ui + "Nav.kt"
 vless_tls(nav_kt, "import androidx.compose.material.icons.automirrored.outlined.ReceiptLong\n",
@@ -1024,6 +1100,8 @@ vless_tls(ui + "MainActivity.kt",
           "            waitingPermission = 0\n"
           "            if (android.os.Build.VERSION.SDK_INT >= 26 && packageManager.canRequestPackageInstalls()) startUpdate(version)\n"
           "        }\n")
+# рекламы в приложении нет, разрешение на рекламный ID не нужно
+edit(MAIN / "AndroidManifest.xml", r'[ \t]*<!-- Advertising ID[^\n]*\n[ \t]*<uses-permission android:name="com\.google\.android\.gms\.permission\.AD_ID" />\n', "")
 edit(MAIN / "AndroidManifest.xml", r"<application", '<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n\n    <application')
 vless_tls(ui + "MainActivity.kt",
           "    private fun compromised(): Boolean",
