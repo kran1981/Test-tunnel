@@ -2,6 +2,14 @@ name: Build APK
 
 on:
   push:
+    # эти файлы в приложение не входят: новый APK из-за них не собирается
+    paths-ignore:
+      - panel.py
+      - vps-setup.sh
+      - version.txt
+      - freeternet-version.txt
+      - README.md
+      - .github/workflows/cleanup.yml
   workflow_dispatch:
 
 permissions:

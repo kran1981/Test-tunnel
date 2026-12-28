@@ -1,0 +1,49 @@
+name: Удалить старые релизы
+
+on:
+  workflow_dispatch:
+    inputs:
+      keep:
+        description: Сколько последних версий оставить
+        default: "3"
+        required: true
+      also:
+        description: Какие ещё номера не удалять (через пробел)
+        default: "64"
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cleanup
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Удалить старые релизы
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          KEEP: ${{ inputs.keep }}
+          ALSO: ${{ inputs.also }}
+        run: |
+          [[ $KEEP =~ ^[1-9][0-9]?$ ]] || { echo "Сколько оставить: число от 1 до 99"; exit 1; }
+          # версии, на которые приложения показывают обновление, не удаляются никогда
+          for f in version.txt freeternet-version.txt; do
+            if [ -f "$f" ]; then ALSO="$ALSO $(head -1 "$f" | tr -d '\r' | sed 's/.*\.//')"; fi
+          done
+          gh release list --limit 500 --json tagName --jq '.[].tagName' > all.txt
+          grep -E '^v1\.0\.[0-9]+$' all.txt | sort -t. -k3,3nr > tags.txt
+          tail -n +$((KEEP + 1)) tags.txt > old.txt
+          for n in $ALSO; do grep -vxF "v1.0.${n##*.}" old.txt > next.txt || true; mv next.txt old.txt; done
+          echo "Остаются:"; grep -vxFf old.txt tags.txt || cat tags.txt
+          echo "Удаляются: $(wc -l < old.txt)"
+          while read -r tag; do
+            gh release delete "$tag" --cleanup-tag --yes < /dev/null
+            echo "удалён $tag"
+          done < old.txt
