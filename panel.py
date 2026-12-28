@@ -174,6 +174,13 @@ def same_person(who):
              who["tgid"], who["tg"], who["tg"])
     return same[0]["device"] if len(same) == 1 else ""
 
+HOW_TO = ("\n\nЧто сделать:\n"
+          "1. Для первого открытия нужен нормальный интернет: Wi-Fi или мобильная сеть.\n"
+          "2. Закройте приложение FREETERNET и откройте его снова.\n"
+          "3. Если включён другой VPN, отключите его.\n"
+          "4. Нажмите большую круглую кнопку. Если телефон спросит про VPN, нажмите «ОК».\n"
+          "5. Подключено — можно пользоваться.")
+
 def tell(note, value, text, device=""):
     """Сообщение в панели. Клиент писал боту — ему ответит бот, иначе кнопка: открыть чат с готовым текстом."""
     bad = any("❌" in str(m) for m in FLASH)
@@ -647,7 +654,7 @@ def admin_action(action, f):
         if is_new:
             until = f" до {datetime.date.fromisoformat(paid):%d.%m.%Y}" if paid else ""
             tell(f"✅ {name}: добавлен{until}" + (f", логин {login}" if login else " без логина: впиши его в карточке"), contact,
-                 f"Готово, доступ открыт{until}. Откройте приложение FREETERNET и нажмите кнопку подключения.", device)
+                 f"✅ Доступ открыт{until}." + HOW_TO, device)
     elif action == "move":
         old = q("SELECT * FROM clients WHERE device=?", f.get("old", ""))
         if not old or not q("SELECT 1 FROM pending WHERE device=?", device) or q("SELECT 1 FROM clients WHERE device=?", device):
@@ -661,7 +668,12 @@ def admin_action(action, f):
             q("UPDATE clients SET tg=? WHERE device=?", fresh["tg"], device)
         q("DELETE FROM pending WHERE device=?", device)
         name = old[0]["name"] or old[0]["login"]
-        FLASH.append(f"✅ {name}: доступ перенесён на ID {device[:8]}. Прежний ID {old[0]['device'][:8]} больше не работает")
+        note = f"✅ {name}: доступ перенесён на ID {device[:8]}. Прежний ID {old[0]['device'][:8]} больше не работает"
+        if fresh and not old[0]["blocked"] and not expired(old[0]):
+            until = f" до {datetime.date.fromisoformat(old[0]['paid']):%d.%m.%Y}" if old[0]["paid"] else ""
+            tell(note, "", f"✅ Доступ перенесён на этот телефон, он открыт{until}." + HOW_TO, device)
+        else:
+            FLASH.append(note)
     elif action == "iphone":
         server, password = server_by_id(int(f["server"])), f.get("password", "").strip()
         if not server or not server["wspath"]:
@@ -699,7 +711,7 @@ def admin_action(action, f):
             sync(server_by_id(c["server"]), c["login"], True)
             until = q("SELECT paid FROM clients WHERE device=?", device)[0]["paid"]
             until = f"{datetime.date.fromisoformat(until):%d.%m.%Y}"
-            tell(f"✅ {c['name'] or c['login']}: продлён до {until}", c["tg"], f"Оплата получена, спасибо! Доступ продлён до {until}.", device)
+            tell(f"✅ {c['name'] or c['login']}: продлён до {until}", c["tg"], f"✅ Оплата получена, спасибо! Доступ продлён до {until}." + (HOW_TO if c["blocked"] or expired(c) else "\n\nНичего делать не нужно, всё работает дальше."), device)
     elif action == "term":
         paid = paid_date(f.get("paid"))
         for c in q("SELECT * FROM clients WHERE device=?", device) if paid else []:
