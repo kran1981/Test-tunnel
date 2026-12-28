@@ -174,12 +174,19 @@ def same_person(who):
              who["tgid"], who["tg"], who["tg"])
     return same[0]["device"] if len(same) == 1 else ""
 
+RULES = ("\n\n⚠️ Чтобы не потерять доступ:\n"
+         "• Не удаляйте приложение сами. Если будет нужно, я напишу вам.\n"
+         "• Не очищайте его данные в настройках телефона.\n"
+         "• Не сбрасывайте телефон до заводских настроек.\n"
+         "После этого или на другом телефоне ID будет новый, а новый ID — это новая оплата.\n"
+         "\n✅ Обновлять можно всё: Android, FREETERNET и любые другие приложения. ID от этого не изменится.")
+
 HOW_TO = ("\n\nЧто сделать:\n"
           "1. Для первого открытия нужен нормальный интернет: Wi-Fi или мобильная сеть.\n"
           "2. Закройте приложение FREETERNET и откройте его снова.\n"
           "3. Если включён другой VPN, отключите его.\n"
           "4. Нажмите большую круглую кнопку. Если телефон спросит про VPN, нажмите «ОК».\n"
-          "5. Подключено — можно пользоваться.")
+          "5. Подключено — можно пользоваться." + RULES)
 
 def tell(note, value, text, device=""):
     """Сообщение в панели. Клиент писал боту — ему ответит бот, иначе кнопка: открыть чат с готовым текстом."""
@@ -711,7 +718,7 @@ def admin_action(action, f):
             sync(server_by_id(c["server"]), c["login"], True)
             until = q("SELECT paid FROM clients WHERE device=?", device)[0]["paid"]
             until = f"{datetime.date.fromisoformat(until):%d.%m.%Y}"
-            tell(f"✅ {c['name'] or c['login']}: продлён до {until}", c["tg"], f"✅ Оплата получена, спасибо! Доступ продлён до {until}." + (HOW_TO if c["blocked"] or expired(c) else "\n\nНичего делать не нужно, всё работает дальше."), device)
+            tell(f"✅ {c['name'] or c['login']}: продлён до {until}", c["tg"], f"✅ Оплата получена, спасибо! Доступ продлён до {until}." + (HOW_TO if c["blocked"] or expired(c) else "\n\nНичего делать не нужно, всё работает дальше." + RULES), device)
     elif action == "term":
         paid = paid_date(f.get("paid"))
         for c in q("SELECT * FROM clients WHERE device=?", device) if paid else []:
