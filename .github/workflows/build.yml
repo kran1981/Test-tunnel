@@ -100,13 +100,13 @@ jobs:
           apk=app/build/outputs/apk/release/app-release.apk
           "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs "$apk" | head -n 3
           mkdir -p dist
-          cp "$apk" "dist/PayloadTunnel-v${VERSION_NAME}.apk"
+          cp "$apk" "dist/Freeternet-v${VERSION_NAME}.apk"
           ls -la dist
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PayloadTunnel-v${{ env.VERSION_NAME }}
+          name: Freeternet-v${{ env.VERSION_NAME }}
           path: dist/*.apk
           if-no-files-found: error
 
@@ -115,12 +115,12 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ env.VERSION_NAME }}
-          name: Payload Tunnel v${{ env.VERSION_NAME }}
+          name: FREETERNET v${{ env.VERSION_NAME }}
           target_commitish: ${{ github.sha }}
           make_latest: true
           files: dist/*.apk
           body: |
             Built from commit ${{ github.sha }} on `${{ github.ref_name }}`.
 
-            Download **PayloadTunnel-v${{ env.VERSION_NAME }}.apk** below and open it on your phone to install
+            Download **Freeternet-v${{ env.VERSION_NAME }}.apk** below and open it on your phone to install
             (allow "Install unknown apps" for your browser or file manager when asked).
