@@ -76,6 +76,23 @@ def paid_date(value):
     except ValueError:
         return ""
 
+def term(text):
+    """Срок словами владельца: «25» дней, «15.02» или «15.02.2027» -> дата ISO; не понял или уже прошло — пусто."""
+    text = re.sub(r"\s*(дн\w*|день)?\.?$", "", (text or "").strip().lower())
+    if re.fullmatch(r"\d{1,4}", text):
+        return (today() + datetime.timedelta(days=int(text))).isoformat() if int(text) <= 3650 else ""
+    m = re.fullmatch(r"(\d{1,2})[./-](\d{1,2})(?:[./-](\d{4}|\d{2}))?", text)
+    if not m:
+        return ""
+    try:
+        year = int(m[3]) + (2000 if len(m[3]) == 2 else 0) if m[3] else today().year
+        day = datetime.date(year, int(m[2]), int(m[1]))
+        if not m[3] and day < today():
+            day = datetime.date(year + 1, int(m[2]), int(m[1]))
+    except ValueError:
+        return ""
+    return day.isoformat() if today() <= day <= today() + datetime.timedelta(days=3650) else ""
+
 def paid_input(value):
     return f'<label>Оплачен до (включительно; пусто — без срока)<input type="date" name="paid" value="{e(value)}"></label>'
 
@@ -225,7 +242,8 @@ def page():
         fast = [s for s in servers if s["mgmt"]]
         if fast:  # одно нажатие: логин, пароль и срок панель сделает сама
             head += ('<form method="post" action="/admin/client">' + hid("device", p["device"]) + hid("create", "1") + hid("limit", "2")
-                     + f'<label>Имя<input name="name" value="{e(who["name"] if who else "")}" autocomplete="off" onkeydown="if(event.keyCode==13)return false"></label><b>Добавить на сервер:</b><br>'
+                     + f'<label>Имя<input name="name" value="{e(who["name"] if who else "")}" autocomplete="off" onkeydown="if(event.keyCode==13)return false"></label>'
+                     '<label>Сколько дней осталось (пусто — 90)<input name="days" type="number" min="0" max="3650" inputmode="numeric" onkeydown="if(event.keyCode==13)return false"></label><b>Добавить на сервер:</b><br>'
                      + "".join(f'<button name="server" value="{s["id"]}" style="margin-right:6px">➕ {e(s["name"])}</button>' for s in fast) + "</form>")
         mine = ""
         if who:
@@ -579,7 +597,7 @@ def admin_action(action, f):
             q("INSERT INTO servers(name,host,port,proxy,payload,hostkey,sni,wspath,wshost,mgmt) VALUES(?,?,?,?,?,?,?,?,?,?)", *vals)
     elif action == "client":
         server = server_by_id(int(f["server"]))
-        login, password, paid = f.get("login", "").strip(), f.get("password", ""), paid_date(f.get("paid"))
+        login, password, paid = f.get("login", "").strip(), f.get("password", ""), paid_date(f.get("paid")) or term(f.get("days"))
         before = q("SELECT tg FROM clients WHERE device=?", device)
         is_new = not before
         contact = tg_clean(f["tg"]) if "tg" in f else None
@@ -682,6 +700,12 @@ def admin_action(action, f):
             until = q("SELECT paid FROM clients WHERE device=?", device)[0]["paid"]
             until = f"{datetime.date.fromisoformat(until):%d.%m.%Y}"
             tell(f"✅ {c['name'] or c['login']}: продлён до {until}", c["tg"], f"Оплата получена, спасибо! Доступ продлён до {until}.", device)
+    elif action == "term":
+        paid = paid_date(f.get("paid"))
+        for c in q("SELECT * FROM clients WHERE device=?", device) if paid else []:
+            q("UPDATE clients SET paid=? WHERE device=?", paid, device)
+            sync(server_by_id(c["server"]), c["login"], True)
+            FLASH.append(f"✅ {c['name'] or c['login']}: срок до {datetime.date.fromisoformat(paid):%d.%m.%Y}")
     elif action == "block":
         q("UPDATE clients SET blocked=1-blocked WHERE device=?", device)
         for c in q("SELECT * FROM clients WHERE device=?", device):
@@ -829,8 +853,9 @@ def bot_client(c, note=""):
         name = f'<a href="tg://user?id={known["tgid"]}">{name}</a>'
     text = (note + "\n\n" if note else "") + (f'👤 <b>{name}</b>{e(status(c))}{" · 🟢 в сети" if c["device"] in app_online() | ssh_online() else ""}\n'
             f'Сервер: {e(server["name"] if server else "удалён")} · логин: <code>{e(c["login"] or "нет")}</code>\nID <code>{e(code)}</code>' + (f'\n{e(c["tg"])}' if c["tg"] else ""))
-    return text, keys([("✅ Оплатил: +90 дней", "e:" + code)],
-                      [("🔓 Разблокировать" if c["blocked"] else "🔒 Заблокировать", f"b:{code}:{1 - c['blocked']}"), ("🗑 Удалить", "d:" + code)])
+    return text, keys([("✅ Оплатил: +90 дней", "e:" + code)], [("📅 Изменить срок", "s:" + code)],
+                      [] if c["device"].startswith("ios") else [("🔁 Перенести на другой ID", "t:" + code)],
+                      [("🔓 Разблокировать" if c["blocked"] else "🔒 Заблокировать", f"b:{code}:{1 - c['blocked']}")], [("🗑 Удалить", "d:" + code)])
 
 def bot_phone(device, title="📱 Новый телефон"):
     """Новый телефон для бота: кнопка на каждый сервер."""
@@ -842,7 +867,15 @@ def bot_phone(device, title="📱 Новый телефон"):
     if old:
         text += f"\n\nС этого Телеграма уже есть клиент «{e(old[0]['name'] or old[0]['login'])}»{e(status(old[0]))}. Сменил телефон или программу? Перенеси его."
         rows.insert(0, [("🔁 Перенести его сюда", f"m:{code}:{old[0]['device'][:8]}")])
+    elif q("SELECT 1 FROM clients LIMIT 1"):
+        rows.append([("🔁 Это мой старый клиент", "o:" + code)])
     return text + ("\n\nДобавить на сервер:" if add else ""), keys(*rows, [("Убрать", "f:" + code)])
+
+def bot_phones(prefix="p:", suffix=""):
+    """Кнопки новых телефонов, последние сверху."""
+    names = {k["device"]: k["name"] for k in q("SELECT * FROM contacts")}
+    return [[(p["device"][:8] + (" · " + names[p["device"]] if p["device"] in names else ""), prefix + p["device"][:8] + suffix)]
+            for p in q("SELECT * FROM pending ORDER BY seen DESC LIMIT 30")]
 
 def bot_do(action, form):
     """Действие панели; сообщения о нём возвращаются текстом, а не на страницу."""
@@ -855,21 +888,58 @@ def bot_do(action, form):
         finally:
             FLASH[:] = kept
 
+WAIT = {}  # бот ждёт от владельца срок: что делать, ID, сервер, когда спросил
+
+def bot_term(text):
+    """Владелец ответил сроком на вопрос бота. None — это не срок, а обычный поиск."""
+    ask = dict(WAIT)
+    if not ask or time.time() - ask["at"] > 600:
+        return None
+    paid = term(text)
+    if not paid:
+        if not re.fullmatch(r"[\d./-]{1,10}(\s*дн\w*)?", text.strip().lower()):
+            WAIT.clear()
+            return None
+        return "Не понял срок или он уже прошёл. Напиши число дней, например 25, или дату, например 15.02", None
+    WAIT.clear()
+    return bot_button(f'{ask["act"]}:{ask["code"]}:{ask["server"]}:{paid}')
+
 def bot_button(data):
     """Нажата кнопка в чате владельца: что показать вместо сообщения."""
-    act, code, extra = (data.split(":") + ["", ""])[:3]
-    if act in ("a", "m", "f", "p"):
+    act, code, extra, value = (data.split(":") + ["", "", ""])[:4]
+    WAIT.clear()
+    if act in ("a", "A", "m", "f", "p", "o", "T"):
         p = by_code("pending", code)
         c = by_code("clients", code)
         if not p:
             return bot_client(c, "Уже подключён") if c else ("Этого телефона больше нет в списке новых", None)
         if act == "p":
             return bot_phone(p["device"])
+        if act == "o":
+            return (f"Телефон с ID <code>{e(code)}</code> уже ждёт. Напиши мне имя, логин или прежний ID клиента, "
+                    "потом нажми в его карточке «🔁 Перенести на другой ID»."), keys([("Назад", "p:" + code)])
+        if act == "T":
+            old = by_code("clients", extra)
+            if not old:
+                return "Этого клиента в панели уже нет", None
+            return (f"Перенести «{e(old['name'] or old['login'] or extra)}» на ID <code>{e(code)}</code>?\n"
+                    f"Логин, сервер и срок останутся. Прежний телефон (ID <code>{e(extra)}</code>) потеряет доступ."), keys(
+                    [("✅ Да, перенести", f"m:{code}:{extra}")], [("Нет", "c:" + extra)])
         if act == "f":
             bot_do("forget", {"device": p["device"]})
             return f"ID <code>{e(code)}</code> убран", None
         if act == "a":
-            note = bot_do("client", {"device": p["device"], "server": extra, "create": "1", "limit": "2"})
+            server = server_by_id(int(extra)) if extra.isdigit() else None
+            if not server:
+                return "Такого сервера больше нет", None
+            WAIT.update(act="A", code=code, server=extra, at=time.time())
+            return (f"ID <code>{e(code)}</code>, сервер {e(server['name'])}.\n<b>На какой срок?</b>\n\nНажми 90 дней или напиши, сколько осталось: "
+                    "число дней (25) или дату (15.02)."), keys([("90 дней", f"A:{code}:{extra}:90")], [("Назад", "p:" + code)])
+        if act == "A":
+            paid = paid_date(value) or term(value)
+            if not paid:
+                return bot_phone(p["device"])
+            note = bot_do("client", {"device": p["device"], "server": extra, "create": "1", "limit": "2", "paid": paid})
         else:
             old = by_code("clients", extra)
             note = bot_do("move", {"device": p["device"], "old": old["device"]}) if old else "❌ Клиент не найден"
@@ -882,6 +952,16 @@ def bot_button(data):
     if not c:
         return "Этого клиента в панели уже нет", None
     form, name = {"device": c["device"]}, e(c["name"] or c["login"] or code)
+    if act == "s":
+        WAIT.update(act="S", code=code, server="", at=time.time())
+        return f"«{name}»{e(status(c))}\n\nНапиши новый срок: сколько дней осталось (25) или дату (15.02).", keys([("Назад", "c:" + code)])
+    if act == "S":
+        return bot_after(c, bot_do("term", {**form, "paid": value})) if paid_date(value) else bot_client(c)
+    if act == "t":
+        rows = bot_phones("T:", ":" + code)
+        return (f"На какой ID перенести «{name}»?" if rows else
+                f"Новых телефонов нет. Пусть «{name}» откроет новое приложение при включённом интернете, потом нажми ещё раз."), keys(
+                *rows, [] if rows else [("🔄 Проверить ещё раз", "t:" + code)], [("Назад", "c:" + code)])
     if act == "e":
         start = max(c["paid"] or "", today().isoformat())
         until = datetime.date.fromisoformat(start) + datetime.timedelta(days=90)
@@ -904,10 +984,8 @@ def bot_text(text):
     """Владелец написал боту: кнопки меню или поиск клиента."""
     find = text.strip().lower()
     if find == "📱 новые телефоны":
-        rows = q("SELECT * FROM pending ORDER BY seen DESC LIMIT 30")
-        names = {k["device"]: k["name"] for k in q("SELECT * FROM contacts")}
-        return ("Новые телефоны:" if rows else "Новых телефонов нет"), keys(
-            *[[(p["device"][:8] + (" · " + names[p["device"]] if p["device"] in names else ""), "p:" + p["device"][:8])] for p in rows])
+        rows = bot_phones()
+        return ("Новые телефоны:" if rows else "Новых телефонов нет"), keys(*rows)
     if find == "⏰ кому продлевать":
         soon = (today() + datetime.timedelta(days=5)).isoformat()
         rows = q("SELECT * FROM clients WHERE COALESCE(paid,'')<>'' AND paid<=? ORDER BY paid DESC", soon)
@@ -942,7 +1020,7 @@ def bot_owner(token, update, owner):
     elif not m.get("text") or re.fullmatch(r"/start(@\w+)?\s+[0-9a-f]{8}", m["text"].strip(), re.I):
         return False
     try:
-        text, buttons = bot_button(press.get("data") or "") if press else bot_text(m["text"])
+        text, buttons = bot_button(press.get("data") or "") if press else bot_term(m["text"]) or bot_text(m["text"])
     except Exception as err:
         text, buttons = f"❌ Не получилось: {e(type(err).__name__)}. Проверь в панели", None
     message = {"chat_id": owner, "text": text[:4000], "parse_mode": "HTML", "link_preview_options": {"is_disabled": True}}
