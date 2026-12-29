@@ -204,9 +204,17 @@ def tell(note, value, text, device=""):
     known = contact_of(device)
     if known and not bad and os.environ.get("TG_TOKEN"):
         try:
-            tg(os.environ["TG_TOKEN"], "sendMessage", {"chat_id": known["tgid"], "text": text, **({"reply_markup": CLIENT_KEYS} if known["tgid"] != OWNER["id"] else {})}, 6)
+            token = os.environ["TG_TOKEN"]
+            tg(token, "sendMessage", {"chat_id": known["tgid"], "text": text, **({"reply_markup": CLIENT_KEYS} if known["tgid"] != OWNER["id"] else {})}, 6)
             q("INSERT OR REPLACE INTO settings(k, v) VALUES(?, '1')", f"kb:{known['tgid']}")
-            return FLASH.append(note + ". Бот сообщил об этом клиенту")
+            copy = ""
+            if OWNER["id"] and OWNER["id"] != known["tgid"]:  # владельцу — такой же текст, чтобы переслать клиенту в личку
+                try:
+                    tg(token, "sendMessage", {"chat_id": OWNER["id"], "text": text}, 6)
+                    copy = " Копию прислал тебе — перешли клиенту в личную переписку."
+                except Exception:
+                    pass
+            return FLASH.append(note + ". Бот сообщил клиенту." + copy)
         except Exception as err:
             note += f". Бот не смог написать клиенту ({err})"
             value = value or f"id:{known['tgid']}"
