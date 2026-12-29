@@ -812,9 +812,11 @@ def tg_ask(token, m, owner, renew=False):
     if m.get("chat", {}).get("type") != "private" or not uid or sender.get("is_bot"):
         return
     text = (m.get("text") or "").strip()
-    code = re.fullmatch(r"(?:/start(?:@\w+)?\s*)?(?:ID\s*)?([0-9a-f]{8})?", text, re.I)
+    # короткий ID, длинный (его копирует меню приложения) или ID внутри фразы
+    code = re.search(r"(?<![0-9a-zA-Z-])([0-9a-f]{8})(?![0-9a-zA-Z])", text, re.I)
+    bare = re.fullmatch(r"/start(@\w+)?|ID", text, re.I)
     asks = re.search(r"продл|оплат|заплат", text, re.I)
-    if not code and not asks:
+    if not code and not bare and not asks:
         return
     recent = [t for t in ASKED.get(uid, []) if now - t < 600]
     if len(recent) >= 5:
