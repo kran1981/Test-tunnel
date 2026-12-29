@@ -867,7 +867,50 @@ def tg_mark(update, chat, owner, anonymous):
 TOLD = {}  # (Телеграм ID, ID телефона) -> когда об этом сообщили владельцу
 TOLD_HOUR = 30  # больше стольких сообщений в час бот владельцу не шлёт
 
-ASKED = {}  # Телеграм ID -> когда писал боту: не больше 5 ответов за 10 минут
+HITS = {}  # Телеграм ID -> [когда писал]
+LAST = {}  # Телеграм ID -> (что прислал, когда)
+MUTED = {}  # Телеграм ID -> до какого времени бот его не слушает
+CROWD = {"start": 0, "count": 0, "told": 0}
+
+def flood(token, u, owner):
+    """Защита от спама: True — сообщение или нажатие пропустить без ответа. Владельца не касается."""
+    press, m, join = u.get("callback_query"), u.get("message") or {}, u.get("chat_join_request")
+    uid = ((press or join or m).get("from") or {}).get("id")
+    if not uid or uid == owner:
+        return False
+    now = time.time()
+    if MUTED.get(uid, 0) > now:
+        return True
+    for store in (HITS, LAST, MUTED):  # память не растёт, сколько бы человек ни писало
+        if len(store) > 5000:
+            store.clear()
+    what = "join" if join else "p" + (press.get("data") or "") if press else (m.get("text") or "").strip().lower()
+    before, when = LAST.get(uid, ("", 0))
+    hits = [t for t in HITS.get(uid, []) if now - t < 600] + [now]
+    HITS[uid], LAST[uid] = hits, (what, now)
+    if len(hits) > 30:  # один человек: 30 раз за 10 минут, дальше тишина на 10 минут
+        MUTED[uid] = now + 600
+        HITS.pop(uid, None)
+        if not join:
+            tg(token, "sendMessage", {"chat_id": uid, "text": "Слишком много нажатий подряд. Бот ответит через 10 минут."}, 6)
+        return True
+    if not join and what == before and now - when < (60 if what == "/start" else 2 if press else 10):  # одно и то же подряд
+        LAST[uid] = (before, when)
+        return True
+    if now - CROWD["start"] > 60:
+        CROWD.update(start=now, count=0)
+    CROWD["count"] += 1
+    if CROWD["count"] <= 60:
+        return False
+    # толпа: больше 60 обращений в минуту — отвечаем только тем, кого бот уже знает
+    if owner and now - CROWD["told"] > 3600:
+        CROWD["told"] = now
+        tg(token, "sendMessage", {"chat_id": owner, "text": "⚠️ На бота идёт спам. Незнакомым он пока не отвечает, клиентам и тебе отвечает. VPN это не касается."}, 6)
+    return not q("SELECT 1 FROM contacts WHERE tgid=?", uid)
+
+def from_owner(u, owner):
+    who = (u.get("callback_query") or u.get("message") or {}).get("from") or {}
+    return bool(owner) and who.get("id") == owner
 
 def days_left(c):
     """Сколько дней осталось: 0 — сегодня последний, меньше нуля — срок истёк, None — без срока."""
@@ -920,12 +963,6 @@ def tg_ask(token, m, owner, renew=False):
     guide = SEND_ID if re.search(r"отправить id", text, re.I) else HELP if re.search(r"помощь", text, re.I) else ""
     if not code and not bare and not asks and not guide:
         return
-    recent = [t for t in ASKED.get(uid, []) if now - t < 600]
-    if len(recent) > 15:
-        return
-    if len(ASKED) > 2000:
-        ASKED.clear()
-    ASKED[uid] = recent + [now]
     def answer(text, buttons=None):
         """Кнопки внизу Телеграм показывает только с сообщением без своих кнопок: первый раз шлём их отдельно."""
         first = uid != owner and not q("SELECT 1 FROM settings WHERE k=?", f"kb:{uid}")
@@ -935,8 +972,6 @@ def tg_ask(token, m, owner, renew=False):
         if first:
             q("INSERT OR REPLACE INTO settings(k, v) VALUES(?, '1')", f"kb:{uid}")
     prefix = (code[1] or "").lower() if code else ""
-    if len(recent) == 15:
-        return answer("Слишком много нажатий подряд. Подождите 10 минут.")
     if guide and not prefix:
         answer(guide)
         if guide == HELP:
@@ -1347,9 +1382,16 @@ def watch_telegram():
                         bot_menus(token, owner)
                     except Exception:  # без меню команд бот работает так же
                         pass
-            for u in tg_updates(token, offset):
+            batch = tg_updates(token, offset)
+            offset = max([offset] + [u["update_id"] + 1 for u in batch])
+            for u in sorted(batch, key=lambda u: not from_owner(u, owner)):  # сначала владелец, потом остальные
+                direct = u.get("callback_query") or u.get("chat_join_request") or (u.get("message") or {}).get("chat", {}).get("type") == "private"
+                try:
+                    if direct and flood(token, u, owner):
+                        continue
+                except Exception:
+                    continue
                 if u.get("chat_join_request"):
-                    offset = u["update_id"] + 1
                     try:
                         bot_join(token, u["chat_join_request"], chat, owner)
                     except Exception:  # заявка останется в самой группе
@@ -1357,14 +1399,12 @@ def watch_telegram():
                     continue
                 private = u.get("message") or {}
                 if owner and private.get("chat", {}).get("id") == owner and private.get("text", "").strip().lower() == "/backup":
-                    offset = u["update_id"] + 1
                     if os.environ.get("BACKUP_PASSWORD"):
                         send_backup()
                     else:
                         tg(token, "sendMessage", {"chat_id": owner, "text": "Копия не настроена. На сервере панели: python3 /opt/panel/panel.py backup"})
                     continue
                 if u.get("callback_query") or private.get("chat", {}).get("type") == "private":
-                    offset = u["update_id"] + 1
                     try:
                         press = u.get("callback_query") or {}
                         if (press.get("data") or "").startswith("r:"):  # клиент нажал «Хочу продлить»
@@ -1385,14 +1425,13 @@ def watch_telegram():
                 mark = tg_mark(u, chat, owner, anonymous)
                 if mark:
                     q("INSERT OR IGNORE INTO news(mark, at) VALUES(?,?)", mark, time.time())
-                offset = u["update_id"] + 1
             TG_STATE["text"] = f'подключён, ваших сообщений: {q("SELECT COUNT(*) n FROM news")[0]["n"]}' + joins
         except Exception as err:
             TG_STATE["text"] = f"❌ {type(err).__name__}: {err}"
             time.sleep(15)
 
 def tg_updates(token, offset, wait=50):
-    return tg(token, "getUpdates", {"offset": offset, "timeout": wait, "allowed_updates": ["message", "channel_post", "callback_query", "chat_join_request"]}, wait + 20)
+    return tg(token, "getUpdates", {"offset": offset, "timeout": wait, "limit": 30, "allowed_updates": ["message", "channel_post", "callback_query", "chat_join_request"]}, wait + 20)
 
 def news(after):
     last = q("SELECT COALESCE(MAX(id), 0) n FROM news")[0]["n"]
