@@ -77,6 +77,15 @@ def paid_date(value):
     except ValueError:
         return ""
 
+def days_text(n):
+    word = "день" if n % 10 == 1 and n % 100 != 11 else "дня" if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else "дней"
+    return f"{n} {word}"
+
+def days_value(value, least=1):
+    """Число дней от least до 3650, иначе 0."""
+    value = str(value or "").strip()
+    return int(value) if re.fullmatch(r"[0-9]{1,4}", value) and least <= int(value) <= 3650 else 0
+
 def term(text):
     """Срок словами владельца: «25» дней, «15.02» или «15.02.2027» -> дата ISO; не понял или уже прошло — пусто."""
     text = re.sub(r"\s*(дн\w*|день)?\.?$", "", (text or "").strip().lower())
@@ -195,7 +204,8 @@ def tell(note, value, text, device=""):
     known = contact_of(device)
     if known and not bad and os.environ.get("TG_TOKEN"):
         try:
-            tg(os.environ["TG_TOKEN"], "sendMessage", {"chat_id": known["tgid"], "text": text}, 6)
+            tg(os.environ["TG_TOKEN"], "sendMessage", {"chat_id": known["tgid"], "text": text, **({"reply_markup": CLIENT_KEYS} if known["tgid"] != OWNER["id"] else {})}, 6)
+            q("INSERT OR REPLACE INTO settings(k, v) VALUES(?, '1')", f"kb:{known['tgid']}")
             return FLASH.append(note + ". Бот сообщил об этом клиенту")
         except Exception as err:
             note += f". Бот не смог написать клиенту ({err})"
@@ -314,7 +324,7 @@ def page():
         search = " ".join([c["device"], c["name"] or "", c["login"] or "", c["tg"] or "", server_name, "в сети" if online else ""]).lower()
         return (f'<details data-s="{e(search)}"><summary>{mark}{e(c["name"])} (ID {e(c["device"][:8])}){e(status(c))}</summary>'
                    + (tg_button(chat, tg_label(chat)) if chat else "")
-                   + button("extend", "Оплатил: +90 дней", d, True)
+                   + button("extend", "Оплатил", d + '<label>Продлить на сколько дней<input name="days" type="number" min="1" max="3650" value="90" inputmode="numeric"></label>', "Продлить клиента?")
                    + button("block", "Разблокировать" if c["blocked"] else "Заблокировать", d)
                    + button("delete", "Удалить клиента", d, "Удалить клиента и его логин на VPS? Вернуть нельзя.")
                    + "<details><summary>Изменить данные</summary>"
@@ -711,11 +721,12 @@ def admin_action(action, f):
             sync(server, login)
         FLASH.append(f"✅ Добавлен {name}, логин {login or "не указан"}. Открой его в списке клиентов: там ссылка для iPhone.")
     elif action == "extend":
+        days = days_value(f.get("days")) or 90
         for c in q("SELECT * FROM clients WHERE device=?", device):
             start = today()
             if c["paid"] and c["paid"] > start.isoformat():
                 start = datetime.date.fromisoformat(c["paid"])
-            q("UPDATE clients SET paid=?, blocked=0 WHERE device=?", (start + datetime.timedelta(days=90)).isoformat(), device)
+            q("UPDATE clients SET paid=?, blocked=0 WHERE device=?", (start + datetime.timedelta(days=days)).isoformat(), device)
             sync(server_by_id(c["server"]), c["login"], True)
             until = q("SELECT paid FROM clients WHERE device=?", device)[0]["paid"]
             until = f"{datetime.date.fromisoformat(until):%d.%m.%Y}"
@@ -767,18 +778,75 @@ def tg(token, method, params, wait=20, kind="application/json"):
             text = ""
         raise RuntimeError(f"{err.code} {text}".strip()) from None
 
-OWNER = {"user": ""}  # @имя владельца: на него ведёт кнопка «Написать, чтобы продлить»
+OWNER = {"user": "", "id": 0}  # @имя владельца: на него ведёт кнопка «Написать, чтобы продлить»
 
-def write_owner(devices):
-    """Кнопки, которые открывают личный чат с владельцем с готовым текстом и ID."""
-    return {"inline_keyboard": [[{"text": "✉️ Написать, чтобы продлить" + (f" {d[:8]}" if len(devices) > 1 else ""),
-                                  "url": f"https://t.me/{OWNER['user']}?text=" + quote(f"Здравствуйте! Хочу продлить FREETERNET. Мой ID: {d[:8]}", safe="")}] for d in devices]}
+BANKS = (("🇵🇱", "Банк Польши"), ("🇧🇾", "Банк РБ"), ("🇱🇹", "Банк Литвы"),
+         ("🇪🇺", "Другой банк (евро)"), ("🅿️", "PayPal"))
+MIN_DAYS = 90  # меньше клиент выбрать не может
+CLIENT_WAIT = {}  # Телеграм ID -> (ID телефона, когда бот спросил число дней)
+
+def owner_link(text):
+    return f"https://t.me/{OWNER['user']}?text=" + quote(text, safe="")
+
+def ask_days(code):
+    """Клиент выбирает, на сколько продлить."""
+    b = [{"text": days_text(n), "callback_data": f"w:{code}:{n}"} for n in (90, 180, 270, 360)]
+    return "На сколько дней продлить?", {"inline_keyboard": [b[:2], b[2:], [{"text": "✍️ Другое число", "callback_data": f"w:{code}:0"}]]}
+
+def ask_pay(code, days):
+    """Клиент выбирает, как платить: кнопка открывает чат с владельцем с готовым текстом."""
+    rows = [[{"text": f"{flag} {bank}", "url": owner_link(f"Здравствуйте! Хочу продлить FREETERNET на {days_text(days)}.\nМой ID: {code}\nОплачивать буду: {bank}")}] for flag, bank in BANKS]
+    return (f"ID {code}, продление на {days_text(days)}.\n\nКак будете платить? Нажмите кнопку: откроется чат, текст уже готов, останется отправить.",
+            {"inline_keyboard": rows + [[{"text": "⬅️ Изменить дни", "callback_data": "w:" + code}]]})
+
+def client_press(token, press):
+    """Клиент нажал кнопку выбора телефона или числа дней."""
+    person, m = press["from"], press.get("message") or {}
+    try:
+        tg(token, "answerCallbackQuery", {"callback_query_id": press["id"]}, 6)
+    except Exception:
+        pass
+    _, code, days = (press["data"].split(":") + ["", ""])[:3]
+    user = tg_clean("@" + person["username"]) or "" if person.get("username") else ""
+    if code not in [c["device"][:8] for c in join_clients(person["id"], user)]:
+        text, buttons = "Этот телефон не найден. Нажмите внизу «📱 Отправить ID».", None
+    elif days == "0":
+        if len(CLIENT_WAIT) > 2000:
+            CLIENT_WAIT.clear()
+        CLIENT_WAIT[person["id"]] = (code, time.time())
+        text, buttons = f"Напишите, на сколько дней продлить. Не меньше {MIN_DAYS}, например 120.", {"inline_keyboard": [[{"text": "⬅️ Назад", "callback_data": "w:" + code}]]}
+    else:
+        CLIENT_WAIT.pop(person["id"], None)
+        text, buttons = ask_pay(code, days_value(days, MIN_DAYS)) if days_value(days, MIN_DAYS) else ask_days(code)
+    message = {"chat_id": person["id"], "text": text, **({"reply_markup": buttons} if buttons else {})}
+    try:
+        tg(token, "editMessageText", {**message, "message_id": m.get("message_id")})
+    except RuntimeError as err:
+        if "not modified" not in str(err):
+            tg(token, "sendMessage", message)
+
+def client_number(token, m):
+    """Клиент написал своё число дней. True — это был ответ на вопрос бота."""
+    uid, text = m.get("from", {}).get("id"), re.sub(r"\s*(дн\w*|день)$", "", (m.get("text") or "").strip().lower())
+    code, asked = CLIENT_WAIT.get(uid, ("", 0))
+    if time.time() - asked > 600 or not re.fullmatch(r"[0-9]{1,6}", text):
+        CLIENT_WAIT.pop(uid, None)
+        return False
+    days = days_value(text, MIN_DAYS)
+    if days:
+        CLIENT_WAIT.pop(uid, None)
+        text, buttons = ask_pay(code, days)
+    else:
+        text = f"Продлить можно не меньше чем на {MIN_DAYS} дней. Напишите другое число." if int(text) < MIN_DAYS else "Это слишком много, до 3650 дней. Напишите другое число."
+        buttons = None
+    tg(token, "sendMessage", {"chat_id": uid, "text": text, **({"reply_markup": buttons} if buttons else {})})
+    return True
 
 def tg_owner(token, chat):
     """ID владельца группы и пишет ли он анонимно (от имени группы)."""
     for m in tg(token, "getChatAdministrators", {"chat_id": chat}):
         if m["status"] == "creator":
-            OWNER["user"] = m["user"].get("username") or ""
+            OWNER.update(user=m["user"].get("username") or "", id=m["user"]["id"])
             return m["user"]["id"], bool(m.get("is_anonymous"))
     return None, False
 
@@ -805,6 +873,38 @@ def days_left(c):
     """Сколько дней осталось: 0 — сегодня последний, меньше нуля — срок истёк, None — без срока."""
     return (datetime.date.fromisoformat(c["paid"]) - today()).days if c["paid"] else None
 
+GROUP_LINK = "https://t.me/+tytO9hprEDwzZmVi"
+
+CLIENT_KEYS = {"keyboard": [[{"text": "💳 Продлить"}, {"text": "📅 Мой срок"}], [{"text": "📱 Отправить ID"}, {"text": "❓ Помощь"}]],
+               "resize_keyboard": True, "is_persistent": True, "input_field_placeholder": "Выберите кнопку ниже"}
+
+HELLO = "Здравствуйте! Это бот FREETERNET. Выберите кнопку внизу 👇"
+
+SEND_ID = ("Как отправить ID:\n"
+           "1. Откройте приложение FREETERNET, интернет должен быть включён.\n"
+           "2. Нажмите там кнопку «Отправить ID».\n\n"
+           "Приложение уже работает и такой кнопки нет? Откройте в нём меню ☰, скопируйте ID и пришлите сюда.")
+
+HELP = ("💳 Продлить — выберите дни и как платить, откроется чат с владельцем, текст уже будет готов.\n"
+        "📅 Мой срок — до какого числа открыт доступ.\n"
+        "📱 Отправить ID — как подключиться в первый раз.\n\n"
+        "Не подключается?\n"
+        "1. Включите Wi-Fi, закройте приложение и откройте снова.\n"
+        "2. Нажмите вверху справа «Обновить по Wi-Fi».\n"
+        "3. Отключите другой VPN, если он включён.\n\n"
+        "Приложение не удаляйте: сменится ID.")
+
+def bot_menus(token, owner):
+    """Команды в меню бота и описание, которое видно до кнопки «СТАРТ»."""
+    def commands(*rows):
+        return [{"command": c, "description": d} for c, d in rows]
+    client = commands(("start", "Начать"), ("renew", "Продлить"), ("status", "Мой срок"), ("id", "Отправить ID"), ("help", "Помощь"))
+    tg(token, "setMyCommands", {"commands": client, "scope": {"type": "all_private_chats"}})
+    tg(token, "setMyDescription", {"description": "Бот FREETERNET: подключение, срок доступа и продление.\n\nНажмите «СТАРТ» внизу 👇"})
+    if owner:
+        tg(token, "setMyCommands", {"scope": {"type": "chat", "chat_id": owner}, "commands": commands(
+            ("start", "Кнопки внизу"), ("new", "Новые телефоны"), ("soon", "Кому продлевать"), ("backup", "Копия панели"), ("help", "Что умеет бот"))})
+
 def tg_ask(token, m, owner, renew=False):
     """Клиент нажал в приложении «Отправить ID»: бот запоминает его чат и сообщает владельцу."""
     sender, now = m.get("from") or {}, time.time()
@@ -812,21 +912,37 @@ def tg_ask(token, m, owner, renew=False):
     if m.get("chat", {}).get("type") != "private" or not uid or sender.get("is_bot"):
         return
     text = (m.get("text") or "").strip()
+    text = {"/renew": "продлить", "/status": "мой срок", "/id": "отправить id", "/help": "помощь"}.get(text.lower().split("@")[0], text)
     # короткий ID, длинный (его копирует меню приложения) или ID внутри фразы
     code = re.search(r"(?<![0-9a-zA-Z-])([0-9a-f]{8})(?![0-9a-zA-Z])", text, re.I)
     bare = re.fullmatch(r"/start(@\w+)?|ID", text, re.I)
-    asks = re.search(r"продл|оплат|заплат", text, re.I)
-    if not code and not bare and not asks:
+    asks = re.search(r"продл|оплат|заплат|мой срок", text, re.I)
+    guide = SEND_ID if re.search(r"отправить id", text, re.I) else HELP if re.search(r"помощь", text, re.I) else ""
+    if not code and not bare and not asks and not guide:
         return
     recent = [t for t in ASKED.get(uid, []) if now - t < 600]
-    if len(recent) >= 5:
+    if len(recent) > 15:
         return
     if len(ASKED) > 2000:
         ASKED.clear()
     ASKED[uid] = recent + [now]
     def answer(text, buttons=None):
-        tg(token, "sendMessage", {"chat_id": uid, "text": text, **({"reply_markup": buttons} if buttons else {})})
+        """Кнопки внизу Телеграм показывает только с сообщением без своих кнопок: первый раз шлём их отдельно."""
+        first = uid != owner and not q("SELECT 1 FROM settings WHERE k=?", f"kb:{uid}")
+        if uid != owner and (first or bare and not prefix) and buttons:
+            tg(token, "sendMessage", {"chat_id": uid, "text": HELLO, "reply_markup": CLIENT_KEYS})
+        tg(token, "sendMessage", {"chat_id": uid, "text": text, **({"reply_markup": buttons or CLIENT_KEYS} if buttons or uid != owner else {})})
+        if first:
+            q("INSERT OR REPLACE INTO settings(k, v) VALUES(?, '1')", f"kb:{uid}")
     prefix = (code[1] or "").lower() if code else ""
+    if len(recent) == 15:
+        return answer("Слишком много нажатий подряд. Подождите 10 минут.")
+    if guide and not prefix:
+        answer(guide)
+        if guide == HELP:
+            row = [[{"text": "👥 Наша группа", "url": GROUP_LINK}]] + ([[{"text": "✉️ Написать владельцу", "url": "https://t.me/" + OWNER["user"]}]] if OWNER["user"] else [])
+            answer("Не помогло? Напишите нам:", {"inline_keyboard": row})
+        return
     if not prefix:  # ID не прислал: узнаём по Телеграму
         user = tg_clean("@" + sender["username"]) or "" if sender.get("username") else ""
         mine = join_clients(uid, user)
@@ -837,15 +953,17 @@ def tg_ask(token, m, owner, renew=False):
                 state = "заблокирован" if c["blocked"] else "срок закончился" if expired(c) else f"доступ {until}"
                 lines.append(f"ID {c['device'][:8]}: {state}")
             if OWNER["user"]:
-                return answer("\n".join(lines) + "\n\nЧтобы продлить, нажмите кнопку и отправьте сообщение. Текст уже готов.", write_owner([c["device"] for c in mine[:5]]))
+                if len(mine) == 1:
+                    ask, buttons = ask_days(mine[0]["device"][:8])
+                else:
+                    ask, buttons = "Какой телефон продлить?", keys(*[[("📱 " + c["device"][:8], "w:" + c["device"][:8])] for c in mine[:5]])
+                return answer("\n".join(lines) + "\n\n" + ask, buttons)
             return answer("\n".join(lines) + "\n\nЧтобы продлить, нажмите кнопку.",
                           keys(*[[("💳 Хочу продлить" + (f" {c['device'][:8]}" if len(mine) > 1 else ""), "r:" + c["device"][:8])] for c in mine[:5]]))
     clients = q("SELECT * FROM clients WHERE lower(substr(device,1,8))=?", prefix) if prefix else []
     waiting = q("SELECT device FROM pending WHERE lower(substr(device,1,8))=?", prefix) if prefix else []
     if len(clients) + len(waiting) != 1:
-        return answer("Откройте приложение FREETERNET при включённом интернете и нажмите там кнопку «Отправить ID»."
-                      " Если приложение уже работает, пришлите сюда ID из его меню ☰."
-                      + (" Такой ID пока не найден." if prefix else ""))
+        return answer("Такой ID пока не найден.\n\n" + SEND_ID if prefix else HELLO + "\n\n" + SEND_ID if bare else "Я вас пока не узнал, нужен ваш ID.\n\n" + SEND_ID)
     name = " ".join("".join(x for x in f'{sender.get("first_name", "")} {sender.get("last_name", "")}' if x.isprintable()).split())[:40]
     user = tg_clean("@" + sender["username"]) or "" if sender.get("username") else ""
     if not any(x.isalnum() for x in name):  # вместо имени «-», точка или смайлик: по такому не найти
@@ -861,11 +979,13 @@ def tg_ask(token, m, owner, renew=False):
         if OWNER["user"]:  # клиент пишет владельцу сам, бот только открывает чат
             c = clients[0]
             if known and known["tgid"] != uid:
-                state = "Этот ID привязан к другому Телеграму."
+                return answer("Этот ID привязан к другому Телеграму. Напишите владельцу.", {"inline_keyboard": [[
+                    {"text": "✉️ Написать владельцу", "url": owner_link(f"Здравствуйте! Мой ID: {c['device'][:8]}, он привязан к другому Телеграму.")}]]})
             else:
                 day = f"{datetime.date.fromisoformat(c['paid']):%d.%m.%Y}" if c["paid"] else ""
                 state = "Доступ заблокирован." if c["blocked"] else f"Срок доступа закончился {day}." if expired(c) else f"Доступ открыт до {day}." if day else "Доступ открыт."
-            return answer(state + "\n\nЧтобы продлить, нажмите кнопку и отправьте сообщение. Текст уже готов.", write_owner([c["device"]]))
+            ask, buttons = ask_days(c["device"][:8])
+            return answer(state + "\n\n" + ask, buttons)
         if not renew and not clients[0]["blocked"] and (left is None or left > 5):  # срок ещё есть, владельца не беспокоим
             if known and known["tgid"] != uid:
                 return answer("Этот ID уже привязан к другому Телеграму. Напишите владельцу.")
@@ -891,7 +1011,14 @@ def tg_ask(token, m, owner, renew=False):
             "Спасибо, ID получен. Когда доступ откроют, я напишу сюда.") if sent and owner else
            "ID записан, но сообщение владельцу не ушло. Напишите ему сами.")
 
-OWNER_KEYS = {"keyboard": [[{"text": "📱 Новые телефоны"}, {"text": "⏰ Кому продлевать"}]], "resize_keyboard": True, "is_persistent": True}
+OWNER_KEYS = {"keyboard": [[{"text": "📱 Новые телефоны"}, {"text": "⏰ Кому продлевать"}], [{"text": "🔍 Найти клиента"}, {"text": "❓ Помощь"}]],
+              "resize_keyboard": True, "is_persistent": True, "input_field_placeholder": "Имя, логин или ID"}
+
+OWNER_HELP = ("📱 <b>Новые телефоны</b> — кто ждёт подключения\n"
+              "⏰ <b>Кому продлевать</b> — срок истёк или осталось до 5 дней\n"
+              "🔍 <b>Найти клиента</b> — напиши имя, @имя, логин или ID\n\n"
+              "Клиент написал тебе лично? Перешли его сообщение сюда, придёт его карточка: продлить, изменить срок, перенести, заблокировать, удалить.\n\n"
+              "/backup — копия панели прямо сейчас")
 
 def keys(*rows):
     return {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row] for row in rows if row]}
@@ -900,7 +1027,7 @@ def by_code(table, code):
     rows = q(f"SELECT * FROM {table} WHERE lower(substr(device,1,8))=?", code.lower())
     return rows[0] if len(rows) == 1 else None
 
-def bot_client(c, note=""):
+def bot_client(c, note="", days=90):
     """Карточка клиента для бота: текст и кнопки."""
     server, known, code = server_by_id(c["server"]), contact_of(c["device"]), c["device"][:8]
     name = e(c["name"] or c["login"] or code)
@@ -908,7 +1035,7 @@ def bot_client(c, note=""):
         name = f'<a href="tg://user?id={known["tgid"]}">{name}</a>'
     text = (note + "\n\n" if note else "") + (f'👤 <b>{name}</b>{e(status(c))}{" · 🟢 в сети" if c["device"] in app_online() | ssh_online() else ""}\n'
             f'Сервер: {e(server["name"] if server else "удалён")} · логин: <code>{e(c["login"] or "нет")}</code>\nID <code>{e(code)}</code>' + (f'\n{e(c["tg"])}' if c["tg"] else ""))
-    return text, keys([("✅ Оплатил: +90 дней", "e:" + code)], [("📅 Изменить срок", "s:" + code)],
+    return text, keys([(f"✅ Оплатил: +{days_text(days)}", f"e:{code}:{days}")], [("➕ Другое число дней", "x:" + code)], [("📅 Изменить срок", "s:" + code)],
                       [] if c["device"].startswith("ios") else [("🔁 Перенести на другой ID", "t:" + code)],
                       [("🔓 Разблокировать" if c["blocked"] else "🔒 Заблокировать", f"b:{code}:{1 - c['blocked']}")], [("🗑 Удалить", "d:" + code)])
 
@@ -950,6 +1077,10 @@ def bot_term(text):
     ask = dict(WAIT)
     if not ask or time.time() - ask["at"] > 600:
         return None
+    if ask["act"] == "X":
+        days = days_value(re.sub(r"\s*(дн\w*|день)$", "", text.strip().lower()))
+        WAIT.clear()
+        return bot_button(f'e:{ask["code"]}:{days}') if days else None
     paid = term(text)
     if not paid:
         if not re.fullmatch(r"[\d./-]{1,10}(\s*дн\w*)?", text.strip().lower()):
@@ -1095,12 +1226,16 @@ def bot_button(data):
         return (f"На какой ID перенести «{name}»?" if rows else
                 f"Новых телефонов нет. Пусть «{name}» откроет новое приложение при включённом интернете, потом нажми ещё раз."), keys(
                 *rows, [] if rows else [("🔄 Проверить ещё раз", "t:" + code)], [("Назад", "c:" + code)])
+    if act == "x":
+        WAIT.update(act="X", code=code, server="", at=time.time())
+        return f"«{name}»{e(status(c))}\n\nНа сколько дней продлить? Напиши число, например 120.", keys([("Назад", "c:" + code)])
+    days = days_value(extra if act == "e" else value) or 90
     if act == "e":
         start = max(c["paid"] or "", today().isoformat())
-        until = datetime.date.fromisoformat(start) + datetime.timedelta(days=90)
-        return f"Продлить «{name}» до {until:%d.%m.%Y}?", keys([("✅ Да, продлить", f"E:{code}:{c['paid'] or '-'}"), ("Нет", "c:" + code)])
+        until = datetime.date.fromisoformat(start) + datetime.timedelta(days=days)
+        return f"Продлить «{name}» на {days_text(days)}, до {until:%d.%m.%Y}?", keys([("✅ Да, продлить", f"E:{code}:{c['paid'] or '-'}:{days}"), ("Нет", "c:" + code)])
     if act == "E":  # второе нажатие той же кнопки срок не добавит: дата уже другая
-        return bot_client(c, "Уже продлён") if extra != (c["paid"] or "-") else bot_after(c, bot_do("extend", form))
+        return bot_client(c, "Уже продлён") if extra != (c["paid"] or "-") else bot_after(c, bot_do("extend", {**form, "days": days}))
     if act == "b":
         return bot_after(c, bot_do("block", form) if str(c["blocked"]) != extra else "")
     if act == "d":
@@ -1116,6 +1251,11 @@ def bot_after(c, note):
 def bot_text(text):
     """Владелец написал боту: кнопки меню или поиск клиента."""
     find = text.strip().lower()
+    find = {"/new": "📱 новые телефоны", "/soon": "⏰ кому продлевать", "/help": "❓ помощь"}.get(find, find)
+    if find == "❓ помощь":
+        return OWNER_HELP, OWNER_KEYS
+    if find == "🔍 найти клиента":
+        return "Напиши имя, @имя, логин или ID. Или перешли сюда сообщение клиента.", OWNER_KEYS
     if find == "📱 новые телефоны":
         rows = bot_phones()
         return ("Новые телефоны:" if rows else "Новых телефонов нет"), keys(*rows)
@@ -1142,16 +1282,18 @@ def bot_forward(m):
     origin, text = m.get("forward_origin") or {}, m.get("text") or m.get("caption") or ""
     person = origin.get("sender_user") or {}
     rows = join_clients(person["id"], tg_clean("@" + person["username"]) or "" if person.get("username") else "") if person else []
+    wish = re.search(r"на ([0-9]{2,4}) д(?:ень|ня|ней)", text)
+    days = days_value(wish[1], 90) if wish else 0
     codes = re.findall(r"(?<![0-9a-zA-Z])[0-9a-f]{8}(?![0-9a-zA-Z])", text, re.I)
     for code in codes:  # ID в тексте точнее: у человека может быть два телефона
         c = by_code("clients", code)
         if c:
-            return bot_client(c)
+            return bot_client(c, days=days or 90)
         p = by_code("pending", code)
         if p:
             return bot_phone(p["device"])
     if len(rows) == 1:
-        return bot_client(rows[0])
+        return bot_client(rows[0], days=days or 90)
     if rows:
         return f"У этого человека клиентов: {len(rows)}", keys(*[[((c["name"] or c["login"] or c["device"][:8])[:30] + " · " + c["device"][:8], "c:" + c["device"][:8])] for c in rows[:30]])
     if origin:
@@ -1192,13 +1334,19 @@ def bot_owner(token, update, owner):
 
 def watch_telegram():
     token, chat = os.environ["TG_TOKEN"], int(os.environ["TG_CHAT"])
-    offset, checked, owner, anonymous, joins = 0, 0, None, False, ""
+    offset, checked, owner, anonymous, joins, menus = 0, 0, None, False, "", None
     while True:
         try:
             if time.time() - checked > 600:
                 owner, anonymous = tg_owner(token, chat)
                 joins = "" if can_invite(token, chat) else ". ⚠️ Заявки в группу бот не видит: сделай его администратором с правом «Добавление участников»"
                 checked = time.time()
+                if menus != owner:
+                    menus = owner
+                    try:
+                        bot_menus(token, owner)
+                    except Exception:  # без меню команд бот работает так же
+                        pass
             for u in tg_updates(token, offset):
                 if u.get("chat_join_request"):
                     offset = u["update_id"] + 1
@@ -1225,6 +1373,10 @@ def watch_telegram():
                             except Exception:  # кнопка нажата давно: запрос всё равно принимаем
                                 pass
                             tg_ask(token, {"chat": {"type": "private"}, "from": press["from"], "text": press["data"][2:]}, owner, True)
+                        elif (press.get("data") or "").startswith("w:"):  # клиент выбирает дни
+                            client_press(token, press)
+                        elif private and private.get("from", {}).get("id") in CLIENT_WAIT and client_number(token, private):
+                            pass
                         elif not bot_owner(token, u, owner):
                             tg_ask(token, private, owner)
                     except Exception:  # клиент закрыл бота или нет связи: остальные сообщения важнее
