@@ -46,6 +46,7 @@ def init():
     if "mgmt" not in [r["name"] for r in q("PRAGMA table_info(servers)")]:
         q("ALTER TABLE servers ADD COLUMN mgmt TEXT DEFAULT ''")
     q("CREATE TABLE IF NOT EXISTS pending(device TEXT PRIMARY KEY, seen REAL)")
+    q("CREATE TABLE IF NOT EXISTS joins(tgid INTEGER PRIMARY KEY, name TEXT, tg TEXT, at REAL)")  # заявки на вступление в группу
     q("CREATE TABLE IF NOT EXISTS contacts(device TEXT PRIMARY KEY, tgid INTEGER, tg TEXT, name TEXT)")  # кто прислал ID боту
     q("CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)")
     q("CREATE TABLE IF NOT EXISTS news(id INTEGER PRIMARY KEY AUTOINCREMENT, mark TEXT UNIQUE, at REAL)")
@@ -925,9 +926,87 @@ def bot_term(text):
     WAIT.clear()
     return bot_button(f'{ask["act"]}:{ask["code"]}:{ask["server"]}:{paid}')
 
+JOIN_HOUR = 30  # больше стольких заявок в час бот не пересылает: они остаются в самой группе
+
+def join_clients(uid, user):
+    return q("SELECT DISTINCT c.* FROM clients c LEFT JOIN contacts k ON k.device=c.device WHERE k.tgid=? OR (?<>'' AND lower(c.tg)=lower(?)) ORDER BY c.paid DESC",
+             uid, user, user)
+
+def join_card(uid):
+    """Кто просится в группу и есть ли он среди клиентов."""
+    who = q("SELECT * FROM joins WHERE tgid=?", uid)
+    if not who:
+        return None
+    who = who[0]
+    rows = join_clients(uid, who["tg"])
+    found = "\n".join(f"✅ Ваш клиент «{e(c['name'] or c['login'])}»{e(status(c))}" for c in rows[:5])
+    return f'<a href="tg://user?id={uid}">{e(who["name"])}</a>{" " + e(who["tg"]) if who["tg"] else ""}\n' + (found or "Среди клиентов не найден")
+
+def bot_join(token, request, chat, owner):
+    """Заявка на вступление в группу: владельцу приходит сообщение с кнопками."""
+    if request["chat"]["id"] != chat or not owner:
+        return
+    person, now = request["from"], time.time()
+    uid = person["id"]
+    q("DELETE FROM joins WHERE at<?", now - 60 * 86400)
+    old = q("SELECT at FROM joins WHERE tgid=?", uid)
+    user = tg_clean("@" + person["username"]) or "" if person.get("username") else ""
+    name = " ".join("".join(x for x in f'{person.get("first_name", "")} {person.get("last_name", "")}' if x.isprintable()).split())[:40]
+    if not any(x.isalnum() for x in name):
+        name = user.lstrip("@") or f"{name} {uid}".strip()
+    # оплаченный клиент проходит сам; кого владелец уже отклонял — снова спросит
+    if any(c["paid"] and not c["blocked"] and not expired(c) for c in join_clients(uid, user)) and not q("SELECT 1 FROM settings WHERE k=?", f"nojoin:{uid}"):
+        try:
+            tg(token, "approveChatJoinRequest", {"chat_id": chat, "user_id": uid})
+        except Exception:  # не вышло — решит владелец
+            pass
+        else:
+            q("INSERT OR REPLACE INTO joins(tgid, name, tg, at) VALUES(?,?,?,?)", uid, name, user, now - 3600)
+            tg(token, "sendMessage", {"chat_id": owner, "parse_mode": "HTML", "disable_notification": True, "link_preview_options": {"is_disabled": True},
+                                      "text": "👥 Принял в группу сам\n" + join_card(uid)})
+            return
+    if old and now - old[0]["at"] < 3600 or q("SELECT COUNT(*) n FROM joins WHERE at>?", now - 3600)[0]["n"] >= JOIN_HOUR:
+        return
+    q("INSERT OR REPLACE INTO joins(tgid, name, tg, at) VALUES(?,?,?,?)", uid, name, user, now)
+    try:
+        tg(token, "sendMessage", {"chat_id": owner, "parse_mode": "HTML", "link_preview_options": {"is_disabled": True},
+                                  "text": "👥 <b>Просится в группу</b>\n" + join_card(uid),
+                                  "reply_markup": keys([("✅ Принять", f"J:{uid}"), ("❌ Отклонить", f"N:{uid}")])})
+    except Exception:
+        q("DELETE FROM joins WHERE tgid=?", uid)  # не дошло: повторная заявка пройдёт сразу
+        raise
+
+def join_answer(act, uid):
+    """Владелец нажал «Принять» или «Отклонить»."""
+    card = join_card(uid) or f"Телеграм ID {uid}"
+    try:
+        tg(os.environ["TG_TOKEN"], "approveChatJoinRequest" if act == "J" else "declineChatJoinRequest", {"chat_id": int(os.environ["TG_CHAT"]), "user_id": uid})
+    except RuntimeError as err:
+        text = str(err)
+        if "ALREADY_PARTICIPANT" in text:
+            return "✅ Уже в группе\n" + card, None
+        if "HIDE_REQUESTER_MISSING" in text:
+            return "Этой заявки уже нет: её обработали в группе или человек передумал\n" + card, None
+        note = "дай боту в группе право «Добавление участников»" if "rights" in text or "ADMIN_REQUIRED" in text else e(text)
+        return f"❌ Не получилось: {note}\n" + card, keys([("✅ Принять", f"J:{uid}"), ("❌ Отклонить", f"N:{uid}")])
+    except OSError:
+        return "❌ Нет связи с Телеграмом, нажми ещё раз\n" + card, keys([("✅ Принять", f"J:{uid}"), ("❌ Отклонить", f"N:{uid}")])
+    if act == "J":
+        q("DELETE FROM settings WHERE k=?", f"nojoin:{uid}")
+    else:
+        q("INSERT OR REPLACE INTO settings(k, v) VALUES(?, '1')", f"nojoin:{uid}")
+    return ("✅ Принят в группу\n" if act == "J" else "❌ Заявка отклонена\n") + card, None
+
+def can_invite(token, chat):
+    """Видит ли бот заявки в группу: для этого ему нужно право добавлять участников."""
+    me = tg(token, "getChatMember", {"chat_id": chat, "user_id": int(token.split(":")[0])})
+    return me["status"] == "administrator" and bool(me.get("can_invite_users"))
+
 def bot_button(data):
     """Нажата кнопка в чате владельца: что показать вместо сообщения."""
     act, code, extra, value = (data.split(":") + ["", "", ""])[:4]
+    if act in ("J", "N") and code.isdigit():
+        return join_answer(act, int(code))
     WAIT.clear()
     if act in ("a", "A", "m", "f", "p", "o", "T"):
         p = by_code("pending", code)
@@ -1059,13 +1138,21 @@ def bot_owner(token, update, owner):
 
 def watch_telegram():
     token, chat = os.environ["TG_TOKEN"], int(os.environ["TG_CHAT"])
-    offset, checked, owner, anonymous = 0, 0, None, False
+    offset, checked, owner, anonymous, joins = 0, 0, None, False, ""
     while True:
         try:
             if time.time() - checked > 600:
                 owner, anonymous = tg_owner(token, chat)
+                joins = "" if can_invite(token, chat) else ". ⚠️ Заявки в группу бот не видит: сделай его администратором с правом «Добавление участников»"
                 checked = time.time()
             for u in tg_updates(token, offset):
+                if u.get("chat_join_request"):
+                    offset = u["update_id"] + 1
+                    try:
+                        bot_join(token, u["chat_join_request"], chat, owner)
+                    except Exception:  # заявка останется в самой группе
+                        pass
+                    continue
                 private = u.get("message") or {}
                 if owner and private.get("chat", {}).get("id") == owner and private.get("text", "").strip().lower() == "/backup":
                     offset = u["update_id"] + 1
@@ -1093,13 +1180,13 @@ def watch_telegram():
                 if mark:
                     q("INSERT OR IGNORE INTO news(mark, at) VALUES(?,?)", mark, time.time())
                 offset = u["update_id"] + 1
-            TG_STATE["text"] = f'подключён, ваших сообщений: {q("SELECT COUNT(*) n FROM news")[0]["n"]}'
+            TG_STATE["text"] = f'подключён, ваших сообщений: {q("SELECT COUNT(*) n FROM news")[0]["n"]}' + joins
         except Exception as err:
             TG_STATE["text"] = f"❌ {type(err).__name__}: {err}"
             time.sleep(15)
 
 def tg_updates(token, offset, wait=50):
-    return tg(token, "getUpdates", {"offset": offset, "timeout": wait, "allowed_updates": ["message", "channel_post", "callback_query"]}, wait + 20)
+    return tg(token, "getUpdates", {"offset": offset, "timeout": wait, "allowed_updates": ["message", "channel_post", "callback_query", "chat_join_request"]}, wait + 20)
 
 def news(after):
     last = q("SELECT COALESCE(MAX(id), 0) n FROM news")[0]["n"]
