@@ -1072,6 +1072,7 @@ def bot_client(c, note="", days=90):
             f'Сервер: {e(server["name"] if server else "удалён")} · логин: <code>{e(c["login"] or "нет")}</code>\nID <code>{e(code)}</code>' + (f'\n{e(c["tg"])}' if c["tg"] else ""))
     return text, keys([(f"✅ Оплатил: +{days_text(days)}", f"e:{code}:{days}")], [("➕ Другое число дней", "x:" + code)], [("📅 Изменить срок", "s:" + code)],
                       [] if c["device"].startswith("ios") else [("🔁 Перенести на другой ID", "t:" + code)],
+                      [("🔗 Отвязать Телеграм", "u:" + code)] if known or c["tg"] else [],
                       [("🔓 Разблокировать" if c["blocked"] else "🔒 Заблокировать", f"b:{code}:{1 - c['blocked']}")], [("🗑 Удалить", "d:" + code)])
 
 def bot_phone(device, title="📱 Новый телефон"):
@@ -1273,6 +1274,15 @@ def bot_button(data):
         return bot_client(c, "Уже продлён") if extra != (c["paid"] or "-") else bot_after(c, bot_do("extend", {**form, "days": days}))
     if act == "b":
         return bot_after(c, bot_do("block", form) if str(c["blocked"]) != extra else "")
+    if act == "u":
+        known = contact_of(c["device"])
+        who = (f'<a href="tg://user?id={known["tgid"]}">{e(known["name"])}</a> {e(known["tg"] or "")}' if known else e(c["tg"])).strip()
+        return (f"Отвязать от «{name}» Телеграм {who}?\n\nДоступ, срок и логин не изменятся. Потом клиент пришлёт боту свой ID, и привяжется тот, кто прислал."
+                ), keys([("🔗 Да, отвязать", "U:" + code), ("Нет", "c:" + code)])
+    if act == "U":
+        q("DELETE FROM contacts WHERE device=?", c["device"])
+        q("UPDATE clients SET tg='' WHERE device=?", c["device"])
+        return bot_after(c, "🔗 Телеграм отвязан")
     if act == "d":
         return f"Удалить «{name}» и его логин на VPS? Вернуть нельзя.", keys([("🗑 Да, удалить", "D:" + code), ("Нет", "c:" + code)])
     if act == "D":
