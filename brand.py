@@ -1284,6 +1284,8 @@ print("OK: send id")
 # ---- спрятать адрес панели и секрет: в APK лежат перемешанными, поиском не найти ----
 NET = MAIN / "java/com/payloadtunnel/net"
 gradle = Path("app/build.gradle.kts")
+# Base64 в Gradle-скрипте доступен только через импорт сверху файла.
+vless_tls(str(gradle), "import java.util.Properties\n", "import java.util.Properties\nimport java.util.Base64\n")
 vless_tls(str(gradle),
           '        // Server + secrets come from CI (GitHub secrets) with local-dev defaults.\n'
           '        buildConfigField("String", "SERVER_URL", "\\"${System.getenv("SERVER_URL") ?: "http://216.158.234.252:8080"}\\"")\n'
@@ -1293,7 +1295,7 @@ vless_tls(str(gradle),
           '            val k = intArrayOf(0x5b, 0x27, 0x9c, 0x41, 0x6e, 0xa3, 0x12, 0xd7, 0x88, 0x3f, 0xf1, 0x60, 0x2a, 0xb4, 0x05, 0xce, 0x74, 0x19, 0x93, 0xe8, 0x4d, 0xa0, 0x7b, 0x36)\n'
           '            val b = v.toByteArray(Charsets.UTF_8)\n'
           '            val out = ByteArray(b.size) { (b[it].toInt() xor k[it % k.size]).toByte() }\n'
-          '            return java.util.Base64.getEncoder().encodeToString(out)\n'
+          '            return Base64.getEncoder().encodeToString(out)\n'
           '        }\n'
           '        buildConfigField("String", "SERVER_URL", "\\"${obf(System.getenv("SERVER_URL") ?: "http://216.158.234.252:8080")}\\"")\n'
           '        buildConfigField("String", "APP_SECRET", "\\"${obf(System.getenv("APP_SECRET") ?: "change-me-shared-app-secret")}\\"")')
